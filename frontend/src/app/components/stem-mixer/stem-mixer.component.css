@@ -76,6 +76,19 @@
   border-color: var(--primary);
 }
 
+.presets button.active {
+  background: var(--accent-tint);
+  border-color: var(--primary);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.mixer-badge-err {
+  font-size: 0.72rem;
+  color: #b3261e;
+  font-weight: 600;
+}
+
 .faders {
   display: flex;
   flex-direction: column;

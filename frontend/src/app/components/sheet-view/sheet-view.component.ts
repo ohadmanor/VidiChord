@@ -1,11 +1,12 @@
-import { CommonModule } from '@angular/common';
 import {
+  ChangeDetectionStrategy,
   Component,
-  EventEmitter,
-  Input,
-  Output,
+  ElementRef,
   computed,
-  signal,
+  effect,
+  inject,
+  input,
+  output,
 } from '@angular/core';
 import {
   InstrumentalBlock,
@@ -13,64 +14,63 @@ import {
   SheetBlock,
   SheetDoc,
 } from '../../models/artifacts';
+import {
+  prefersFlatsForKey,
+  transposeChordRow,
+  transposeInstrumentalText,
+  transposeKey,
+} from '../../utils/chords';
 
 /**
- * Renders a `SheetDoc` produced by stage 4.
- *
- * The component only displays and edits blocks - it never computes chord
- * positions. Alignment is carried in the spacing of `chord_line`, which the
- * backend built, so the chord row must stay `dir="ltr"` and `white-space: pre`
- * even for a right-to-left song.
+ * Renders a `SheetDoc` produced by stage 4 with non-destructive transposition,
+ * font scaling, and playback follow-scroll.
  */
 @Component({
   selector: 'app-sheet-view',
   standalone: true,
-  imports: [CommonModule],
+  changeDetection: ChangeDetectionStrategy.OnPush,
   templateUrl: './sheet-view.component.html',
   styleUrls: ['./sheet-view.component.css'],
 })
 export class SheetViewComponent {
-  @Input({ required: true }) set sheet(value: SheetDoc | null) {
-    this._sheet.set(value);
-  }
-  get sheet(): SheetDoc | null {
-    return this._sheet();
-  }
+  private readonly hostRef = inject(ElementRef<HTMLElement>);
 
-  /** Playback position, used to highlight the line currently sounding. */
-  @Input() set currentTime(value: number) {
-    this._currentTime.set(value);
-  }
+  readonly sheet = input<SheetDoc | null>(null);
+  readonly currentTime = input(0);
+  readonly editable = input(false);
+  readonly transpose = input(0);
+  readonly capo = input(0);
+  readonly preferFlats = input<boolean | null>(null);
+  readonly follow = input(true);
+  readonly fontScale = input(1);
+  readonly isPlaying = input(false);
 
-  @Input() editable = false;
+  readonly blockChanged = output<{ index: number; block: SheetBlock }>();
+  readonly seek = output<number>();
 
-  /** Emitted when a lyric line or chord row is edited. */
-  @Output() blockChanged = new EventEmitter<{ index: number; block: SheetBlock }>();
+  readonly blocks = computed(() => this.sheet()?.blocks ?? []);
+  readonly isRtl = computed(() => this.sheet()?.is_rtl ?? false);
+  readonly effectiveShift = computed(() => this.transpose() - this.capo());
+  readonly effectiveFlats = computed(() => {
+    const explicit = this.preferFlats();
+    if (explicit !== null) return explicit;
+    return prefersFlatsForKey(transposeKey(this.sheet()?.key ?? '', this.effectiveShift()));
+  });
 
-  /** Emitted when the user clicks a block, to seek playback to it. */
-  @Output() seek = new EventEmitter<number>();
-
-  private readonly _sheet = signal<SheetDoc | null>(null);
-  private readonly _currentTime = signal(0);
-
-  readonly blocks = computed(() => this._sheet()?.blocks ?? []);
-  readonly isRtl = computed(() => this._sheet()?.is_rtl ?? false);
-
-  // The heading songbook prints above every sheet: title, artist, and the key
-  // it is in. Computed rather than read through `?.` chains in the template,
-  // which Angular 18 miscompiles into an undeclared temporary.
-  readonly title = computed(() => this._sheet()?.title ?? '');
-  readonly artist = computed(() => this._sheet()?.artist ?? '');
-  readonly key = computed(() => this._sheet()?.key ?? '');
+  readonly title = computed(() => this.sheet()?.title ?? '');
+  readonly artist = computed(() => this.sheet()?.artist ?? '');
+  readonly key = computed(() => {
+    const raw = this.sheet()?.key ?? '';
+    return raw ? transposeKey(raw, this.transpose(), this.effectiveFlats()) : '';
+  });
   readonly hasHeading = computed(() => !!(this.title() || this.artist()));
 
-  /** Index of the block currently sounding, or -1. */
   readonly activeIndex = computed(() => {
-    const time = this._currentTime();
+    const time = this.currentTime();
     const blocks = this.blocks();
     let active = -1;
     for (let i = 0; i < blocks.length; i++) {
-      const start = (blocks[i] as any).start ?? 0;
+      const start = blocks[i].start ?? 0;
       if (start <= time) {
         active = i;
       } else {
@@ -80,8 +80,18 @@ export class SheetViewComponent {
     return active;
   });
 
-  /** True for the block that opens a section, which is spaced away from the
-   *  one before it. Sections are not named on the sheet. */
+  constructor() {
+    effect(() => {
+      const active = this.activeIndex();
+      if (active < 0 || !this.follow() || this.editable() || !this.isPlaying()) return;
+      const host = this.hostRef.nativeElement;
+      const el = host.querySelector(`[data-block-index="${active}"]`) as HTMLElement | null;
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
+    });
+  }
+
   startsSection(block: SheetBlock): boolean {
     return block.starts_section;
   }
@@ -94,32 +104,84 @@ export class SheetViewComponent {
     return block.type === 'lyric';
   }
 
+  displayedChordLine(block: LyricBlock): string {
+    const shift = this.effectiveShift();
+    if (!block.chord_line) return '';
+    return shift === 0
+      ? block.chord_line
+      : transposeChordRow(block.chord_line, shift, this.effectiveFlats());
+  }
+
+  displayedInstrumental(block: InstrumentalBlock): string {
+    const shift = this.effectiveShift();
+    return shift === 0
+      ? block.text
+      : transposeInstrumentalText(block.text, shift, this.effectiveFlats());
+  }
+
+  onEditableKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      (event.target as HTMLElement).blur();
+    } else if (event.key === 'Escape') {
+      const target = event.target as HTMLElement;
+      target.dataset['cancel'] = '1';
+      target.blur();
+    }
+  }
+
   onLyricEdit(index: number, block: LyricBlock, event: Event): void {
-    const text = ((event.target as HTMLElement).innerText ?? '')
-      .replace(/\n/g, '')
-      .trim();
+    const element = event.target as HTMLElement;
+    if (element.dataset['cancel'] === '1') {
+      delete element.dataset['cancel'];
+      element.innerText = block.text;
+      return;
+    }
+    const text = (element.innerText ?? '').replace(/\n/g, '').trim();
     if (text === block.text) return;
     this.blockChanged.emit({ index, block: { ...block, text } });
   }
 
   onChordEdit(index: number, block: LyricBlock, event: Event): void {
-    // Trailing spaces carry the alignment, so only the line break is stripped.
-    const chordLine = ((event.target as HTMLElement).innerText ?? '').replace(/\n/g, '');
-    if (chordLine === block.chord_line) return;
-    this.blockChanged.emit({ index, block: { ...block, chord_line: chordLine } });
+    const element = event.target as HTMLElement;
+    const shown = this.displayedChordLine(block);
+    if (element.dataset['cancel'] === '1') {
+      delete element.dataset['cancel'];
+      element.innerText = shown || ' ';
+      return;
+    }
+    // Preserve leading spacing when genuine chords were typed; ignore the `' '` placeholder.
+    let chordLine = (element.innerText ?? '').replace(/[\n\r]/g, '');
+    if (!chordLine.trim()) chordLine = '';
+    if (chordLine === shown) return;
+    const shift = this.effectiveShift();
+    const stored = shift === 0 || !chordLine
+      ? chordLine
+      : transposeChordRow(chordLine, -shift);
+    if (stored === block.chord_line) return;
+    this.blockChanged.emit({ index, block: { ...block, chord_line: stored } });
   }
 
   onInstrumentalEdit(index: number, block: InstrumentalBlock, event: Event): void {
-    const text = ((event.target as HTMLElement).innerText ?? '').trim();
-    if (text === block.text) return;
-    this.blockChanged.emit({ index, block: { ...block, text } });
+    const element = event.target as HTMLElement;
+    const shown = this.displayedInstrumental(block);
+    if (element.dataset['cancel'] === '1') {
+      delete element.dataset['cancel'];
+      element.innerText = shown;
+      return;
+    }
+    const text = (element.innerText ?? '').trim();
+    if (text === shown) return;
+    const shift = this.effectiveShift();
+    const stored = shift === 0 || !text
+      ? text
+      : transposeInstrumentalText(text, -shift);
+    if (stored === block.text) return;
+    this.blockChanged.emit({ index, block: { ...block, text: stored } });
   }
 
-  blockStart(block: SheetBlock): number {
-    return (block as any).start ?? 0;
-  }
-
-  trackByIndex(index: number): number {
-    return index;
+  onBlockClick(block: SheetBlock): void {
+    if (this.editable()) return;
+    this.seek.emit(block.start ?? 0);
   }
 }

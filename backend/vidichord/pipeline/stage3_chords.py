@@ -26,6 +26,7 @@ two in step.
 
 from __future__ import annotations
 
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -36,7 +37,7 @@ from ..chords import cleanup as cleanup_mod
 from ..chords import engines
 from ..chords.fusion import FusionConfig, decode
 from ..config import ESSENTIA_BIN
-from ..models import Bar, Beat, ChordsDoc, SourceDoc
+from ..models import Bar, Beat, ChordsDoc, SourceDoc, StemsDoc
 from ..project import audio_fingerprint
 from . import StageContext
 
@@ -85,11 +86,39 @@ def _essentia_frames(
     return engines.smooth_essentia_frames(list(labels)), key
 
 
+def _load_bass_stem(
+    context: StageContext, fingerprint: str
+) -> tuple[np.ndarray | None, float | None]:
+    """Optional Demucs bass stem for slash-chord detection when opted in."""
+    if os.environ.get("VIDICHORD_CHORDS_USE_BASS_STEM", "").strip() not in ("1", "true", "yes"):
+        return None, None
+    stems = context.project.read_optional(StemsDoc)
+    if stems is None or not stems.separated or stems.audio_fingerprint != fingerprint:
+        return None, None
+    relative = stems.path_for("bass")
+    if not relative:
+        return None, None
+    candidate = context.project.root / relative
+    if not candidate.is_file():
+        return None, None
+    try:
+        import librosa
+
+        y_bass, sr_bass = librosa.load(str(candidate), sr=22050)
+        return y_bass, float(sr_bass)
+    except Exception:
+        return None, None
+
+
 def _librosa_features(
-    y_native: np.ndarray, sr_native: float, context: StageContext
+    y_native: np.ndarray,
+    sr_native: float,
+    context: StageContext,
+    bass_y: np.ndarray | None = None,
+    bass_sr: float | None = None,
 ) -> engines.ChromaFeatures | None:
     try:
-        return engines.librosa_chord_features(y_native, sr_native)
+        return engines.librosa_chord_features(y_native, sr_native, bass_y=bass_y, bass_sr=bass_sr)
     except Exception as exc:
         context.report(f"librosa chord engine unavailable: {exc}", None)
         return None
@@ -222,9 +251,8 @@ def _refuse_stored(context: StageContext, config, cleanup_config) -> bool:
     labels = _stored_engine_labels(existing.bars)
     if labels is None or set(labels) != _available_engines():
         return False
-    if not existing.downbeats_tracked and "madmom" in labels:
-        # The grid was estimated although madmom is available - a fresh run
-        # may well track it properly, so don't cement the fallback.
+    if not existing.downbeats_tracked and "madmom" not in labels and "madmom" in _available_engines():
+        # The grid was estimated while madmom was missing - re-run once installed.
         return False
 
     context.report("Re-fusing stored engine predictions...", 40.0)
@@ -263,6 +291,9 @@ def run(context: StageContext) -> None:
     if not context.param("force", False) and _refuse_stored(context, config, cleanup_config):
         return
 
+    fingerprint = audio_fingerprint(project.audio_path)
+    bass_y, bass_sr = _load_bass_stem(context, fingerprint)
+
     # Every engine except beat tracking runs off the main thread: Essentia is
     # a subprocess, madmom chord recognition fans out to worker processes, and
     # the librosa features are GIL-releasing FFT work. Beat tracking keeps the
@@ -279,7 +310,9 @@ def run(context: StageContext) -> None:
             project.write(source)
 
         madmom_future = pool.submit(_madmom_raw_segments, y_44k, context)
-        librosa_future = pool.submit(_librosa_features, y_native, sr_native, context)
+        librosa_future = pool.submit(
+            _librosa_features, y_native, sr_native, context, bass_y, bass_sr
+        )
 
         context.report("Tracking beats and downbeats...", 15.0)
         grid = beats_mod.track(y_44k, y_native, sr_native, duration)

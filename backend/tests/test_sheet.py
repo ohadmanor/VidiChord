@@ -458,3 +458,28 @@ class TestSongbookFile:
 
         assert again == first
         assert json.loads(again.read_text(encoding="utf-8"))["title"] == "T"
+
+
+class TestRtlAndNiqqud:
+    def test_rtl_chords_preserve_chronological_order_on_collision(self):
+        row = render_chord_row(
+            "מילה",
+            [],
+            [TimedChord(time=0.0, chord="Am"), TimedChord(time=0.5, chord="Dm")],
+            start=0.0,
+            end=2.0,
+            rtl=True,
+        )
+        # Rendered chronologically then mirrored for RTL display so the earlier
+        # chord ("Am") stays to the right of the later chord ("Dm").
+        assert row.index("Dm") < row.index("Am")
+
+    def test_hebrew_niqqud_does_not_inflate_chord_column_offset(self):
+        from vidichord.sheet.layout import _visual_len
+
+        plain = "שלום עולם"
+        vocalized = "שָׁלוֹם עוֹלָם"
+        assert _visual_len(vocalized) == _visual_len(plain)
+        row_plain = render_chord_row(plain, [], [TimedChord(time=2.0, chord="C")], start=0.0, end=2.0)
+        row_niqqud = render_chord_row(vocalized, [], [TimedChord(time=2.0, chord="C")], start=0.0, end=2.0)
+        assert row_niqqud == row_plain

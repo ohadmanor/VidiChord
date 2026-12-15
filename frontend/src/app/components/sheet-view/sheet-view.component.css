@@ -39,9 +39,23 @@
 
 .song-byline {
   display: flex;
+  align-items: center;
   gap: 0.75rem;
   font-size: 0.95rem;
   color: var(--text-muted);
+}
+
+.capo-badge {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent-tint);
+  color: var(--accent);
+}
+
+.sheet.editable .block {
+  cursor: text;
 }
 
 .block {
@@ -82,7 +96,7 @@
 .instrumental {
   color: var(--secondary);
   font-weight: 600;
-  font-size: 0.9rem;
+  font-size: calc(0.9rem * var(--sheet-scale, 1));
   white-space: pre-wrap;
   padding: 2px 0;
   outline: none;
@@ -111,7 +125,7 @@
      line. Courier New is metric-identical across both; Liberation Mono and
      DejaVu Sans Mono are the equivalents where it is absent. */
   font-family: 'Courier New', 'Liberation Mono', 'DejaVu Sans Mono', monospace;
-  font-size: 1rem;
+  font-size: calc(1rem * var(--sheet-scale, 1));
   white-space: pre;
   /* Each row keeps its own base direction - chord names read left to right
      whatever the song does - while sharing the edge they are measured from. */

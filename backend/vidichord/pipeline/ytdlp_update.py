@@ -544,7 +544,9 @@ def _pip_upgrade() -> None:
 # -- the packaged app's upgrade ----------------------------------------------
 
 #: yt-dlp's pin on the yt-dlp-ejs release it expects, in its metadata.
-_EJS_PIN = re.compile(r"^yt-dlp-ejs\s*==\s*([\w.]+)\s*;.*extra\s*==\s*['\"]default['\"]")
+_EJS_PIN = re.compile(
+    r"^yt-dlp-ejs\s*(?:==|~=|>=)\s*([\w.]+)\s*;.*extra\s*==\s*['\"]default['\"]"
+)
 
 #: The oldest Python a release accepts, from its metadata.
 _PYTHON_FLOOR = re.compile(r">=\s*(\d+)\.(\d+)")
@@ -632,8 +634,9 @@ def _unpack(wheel: bytes, directory: Path) -> None:
     """Unpack a wheel - a zip - refusing any entry that would land outside."""
     with zipfile.ZipFile(io.BytesIO(wheel)) as archive:
         for name in archive.namelist():
-            parts = PurePosixPath(name).parts
-            if name.startswith(("/", "\\")) or ".." in parts or ":" in name:
+            normalized = name.replace("\\", "/")
+            parts = PurePosixPath(normalized).parts
+            if normalized.startswith("/") or ".." in parts or ":" in name:
                 raise RuntimeError(f"the downloaded wheel holds an unsafe path: {name}")
         archive.extractall(directory)
 

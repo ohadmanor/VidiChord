@@ -156,7 +156,7 @@ def safe_filename(title: str, artist: str, song_id: str = "") -> str:
 
 def songbook_id(song_id: str) -> str:
     """A songbook id for a song: the same on every export, different per song."""
-    return "song_vc_" + hashlib.sha1(song_id.encode("utf-8")).hexdigest()[:12]
+    return "song_vc_" + hashlib.sha1(song_id.encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
 
 
 def _text(value: str | None) -> str:

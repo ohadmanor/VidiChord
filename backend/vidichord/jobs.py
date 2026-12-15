@@ -157,6 +157,21 @@ class JobManager:
             self._condition.wait(timeout)
             return self._jobs.get(job_id)
 
+    def wait_for_snapshot(
+        self, job_id: str, since: int, timeout: float = 1.0
+    ) -> tuple[int, dict, bool] | None:
+        """Atomically wait and return ``(version, snapshot, finished)`` under lock."""
+        with self._condition:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.version <= since and not job.finished:
+                self._condition.wait(timeout)
+                job = self._jobs.get(job_id)
+                if job is None:
+                    return None
+            return job.version, job.snapshot(), job.finished
+
     # -- writing -----------------------------------------------------------
 
     def _update(self, job: Job, **changes) -> None:

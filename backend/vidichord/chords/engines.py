@@ -156,7 +156,12 @@ class ChromaFeatures:
     sr: float
 
 
-def librosa_chord_features(y: np.ndarray, sr: float) -> ChromaFeatures:
+def librosa_chord_features(
+    y: np.ndarray,
+    sr: float,
+    bass_y: np.ndarray | None = None,
+    bass_sr: float | None = None,
+) -> ChromaFeatures:
     """The frame-level half of the librosa engine.
 
     Needs no beat grid, so it can run concurrently with beat tracking.
@@ -168,15 +173,43 @@ def librosa_chord_features(y: np.ndarray, sr: float) -> ChromaFeatures:
         sr = _CHROMA_SR
 
     harmonic = harmonic_component(y)
-    chroma = librosa.feature.chroma_cqt(y=harmonic, sr=sr, hop_length=_HOP_LENGTH)
+    tuning = float(librosa.estimate_tuning(y=harmonic, sr=sr))
+    chroma = librosa.feature.chroma_cqt(
+        y=harmonic, sr=sr, hop_length=_HOP_LENGTH, tuning=tuning
+    )
 
-    # A separate low-register CQT gives the bass note for slash chords.
+    bass_source = harmonic
+    if bass_y is not None and len(bass_y) > 0:
+        b_sr = float(bass_sr or sr)
+        bass_source = (
+            librosa.resample(bass_y, orig_sr=b_sr, target_sr=sr)
+            if b_sr != sr
+            else bass_y
+        )
+
+    # A separate low-register CQT (C1-B2) gives the bass note for slash chords.
     bass_cqt = np.abs(
-        librosa.cqt(y=harmonic, sr=sr, fmin=32.7, n_bins=36, hop_length=_HOP_LENGTH)
+        librosa.cqt(
+            y=bass_source,
+            sr=sr,
+            fmin=32.7,
+            n_bins=24,
+            hop_length=_HOP_LENGTH,
+            tuning=tuning,
+        )
     )
     bass_chroma = np.zeros((12, bass_cqt.shape[1]))
     for pitch in range(12):
         bass_chroma[pitch, :] = np.sum(bass_cqt[pitch::12, :], axis=0)
+
+    # Align frame counts if stems differ slightly in trailing samples.
+    if bass_chroma.shape[1] != chroma.shape[1]:
+        frames = chroma.shape[1]
+        if bass_chroma.shape[1] > frames:
+            bass_chroma = bass_chroma[:, :frames]
+        else:
+            pad = frames - bass_chroma.shape[1]
+            bass_chroma = np.pad(bass_chroma, ((0, 0), (0, pad)))
 
     return ChromaFeatures(chroma=chroma, bass_chroma=bass_chroma, sr=float(sr))
 
@@ -185,8 +218,13 @@ def librosa_beat_chords(
     features: ChromaFeatures, intervals: list[tuple[float, float]]
 ) -> list[str]:
     """Template-match chroma against chord templates, one label per beat."""
-    states, templates, priors = _build_templates()
+    if not intervals:
+        return []
     chroma, bass_chroma, sr = features.chroma, features.bass_chroma, features.sr
+    if chroma.shape[1] == 0:
+        return [NO_CHORD] * len(intervals)
+
+    states, templates, priors = _build_templates()
 
     n_beats = len(intervals)
     beat_chroma = np.zeros((12, n_beats))
@@ -218,6 +256,10 @@ def librosa_beat_chords(
 def _add_slash_chords(labels: list[str], beat_bass: np.ndarray) -> list[str]:
     """Promote a chord to a slash chord when the bass sits on a chord tone."""
     out: list[str] = []
+    bass_peaks = np.max(beat_bass, axis=0) if beat_bass.size else np.array([])
+    ref_energy = float(np.median(bass_peaks[bass_peaks > 0])) if np.any(bass_peaks > 0) else 0.0
+    min_energy = max(1e-4, min(_MIN_BASS_ENERGY, ref_energy * 0.35))
+
     for index, label in enumerate(labels):
         root, quality, _ = split_chord(label)
         if root == NO_CHORD:
@@ -232,7 +274,7 @@ def _add_slash_chords(labels: list[str], beat_bass: np.ndarray) -> list[str]:
         is_inversion = (
             bass_note != root
             and bass_note in chord_tones(root, quality)
-            and float(np.max(bass_vector)) > _MIN_BASS_ENERGY
+            and float(np.max(bass_vector)) > min_energy
             and normalised[bass_index] > _MIN_BASS_SHARE
         )
         out.append(normalize_chord(f"{label}/{bass_note}" if is_inversion else label))
@@ -264,6 +306,8 @@ def run_essentia(binary: Path, audio_path: Path) -> tuple[dict, dict]:
             encoding="utf-8",
             errors="replace",
             env=env,
+            timeout=180,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode != 0:
             raise RuntimeError(
@@ -294,19 +338,19 @@ def run_essentia(binary: Path, audio_path: Path) -> tuple[dict, dict]:
 
 
 def smooth_essentia_frames(labels: list[str]) -> list[str]:
-    """Viterbi-smooth Essentia's frame-level output over its 24 triads."""
+    """Viterbi-smooth Essentia's frame-level output over 24 triads plus silence."""
     import librosa
 
-    triads = [f"{root}{quality}" for root in ROOTS for quality in ("", "m")]
-    index_of = {label: index for index, label in enumerate(triads)}
-    n_states, n_frames = len(triads), len(labels)
+    states = [f"{root}{quality}" for root in ROOTS for quality in ("", "m")] + [NO_CHORD]
+    index_of = {label: index for index, label in enumerate(states)}
+    n_states, n_frames = len(states), len(labels)
     if n_frames == 0:
         return labels
 
     try:
         emissions = np.full((n_states, n_frames), 0.05 / (n_states - 1))
         for frame, label in enumerate(labels):
-            cleaned = label.replace(NO_CHORD, "")
+            cleaned = normalize_chord(label)
             position = index_of.get(cleaned)
             if position is None:
                 emissions[:, frame] = 1.0 / n_states
@@ -317,7 +361,7 @@ def smooth_essentia_frames(labels: list[str]) -> list[str]:
         np.fill_diagonal(transitions, 0.95)
 
         path = librosa.sequence.viterbi(emissions, transitions)
-        return [triads[index] for index in path]
+        return [states[index] for index in path]
     except Exception as exc:  # pragma: no cover - numerical edge cases
         print(f"Essentia smoothing skipped: {exc}", file=sys.stderr)
         return labels

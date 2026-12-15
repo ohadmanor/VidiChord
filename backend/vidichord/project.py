@@ -26,6 +26,8 @@ import hashlib
 import json
 import os
 import re
+import tempfile
+import threading
 import time
 import unicodedata
 from pathlib import Path
@@ -71,7 +73,7 @@ def audio_fingerprint(path: Path) -> str:
     both store it, so each can tell whether what it computed still describes
     the audio on disk.
     """
-    digest = hashlib.md5()
+    digest = hashlib.md5(usedforsecurity=False)
     size = path.stat().st_size
     digest.update(str(size).encode())
     with path.open("rb") as handle:
@@ -117,6 +119,9 @@ def make_song_id(artist: str, title: str, seed: str = "") -> str:
 _REPLACE_ATTEMPTS = 8
 _REPLACE_PAUSE = 0.05
 
+#: Serialises read-modify-write transitions on project manifests.
+_MANIFEST_LOCK = threading.RLock()
+
 
 def _atomic_write(path: Path, text: str) -> None:
     """Write ``text`` to ``path`` without leaving a truncated file behind.
@@ -126,19 +131,29 @@ def _atomic_write(path: Path, text: str) -> None:
     same sheet, a virus scanner. That surfaced as "access denied" and a lost
     edit, so the swap is retried briefly before it is allowed to fail.
     """
-    tmp = path.with_name(path.name + ".tmp")
-    with tmp.open("w", encoding="utf-8", newline="\n") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+            try:
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == _REPLACE_ATTEMPTS:
+                    raise
+                time.sleep(_REPLACE_PAUSE * attempt)
+    finally:
         try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == _REPLACE_ATTEMPTS:
-                raise
-            time.sleep(_REPLACE_PAUSE * attempt)
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 class SongProject:
@@ -243,15 +258,25 @@ class SongProject:
             return Manifest(song_id=self.song_id)
 
     def write_manifest(self, manifest: Manifest) -> None:
-        manifest.updated_at = utcnow()
-        _atomic_write(self.manifest_path, manifest.model_dump_json(indent=2))
+        with _MANIFEST_LOCK:
+            manifest.updated_at = utcnow()
+            _atomic_write(self.manifest_path, manifest.model_dump_json(indent=2))
+
+    def set_metadata(self, title: str, artist: str) -> Manifest:
+        """Update title and artist on the manifest without clobbering stage state."""
+        with _MANIFEST_LOCK:
+            manifest = self.read_manifest()
+            manifest.title, manifest.artist = title, artist
+            self.write_manifest(manifest)
+            return manifest
 
     def update_stage(self, number: int, state, message: str = "", error: str = "") -> Manifest:
         """Record a stage transition in the manifest and persist it."""
-        manifest = self.read_manifest()
-        manifest.stage(number).mark(state, message=message, error=error)
-        self.write_manifest(manifest)
-        return manifest
+        with _MANIFEST_LOCK:
+            manifest = self.read_manifest()
+            manifest.stage(number).mark(state, message=message, error=error)
+            self.write_manifest(manifest)
+            return manifest
 
     # -- text output -------------------------------------------------------
 

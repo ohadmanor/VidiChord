@@ -1,46 +1,39 @@
-/* Layout and chrome for the application shell.
-   Design tokens (colours, fonts, .btn, .glass-panel) come from styles.css. */
+/* Layout and chrome for the application shell. */
 
 /* ---------------------------------------------------------------- header */
 
 .app-header {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
+  flex-wrap: wrap;
 }
 
 .logo-img {
-  width: 36px;
-  height: 36px;
+  width: 34px;
+  height: 34px;
   border-radius: 8px;
   object-fit: contain;
 }
 
 .logo-text h1 {
-  font-size: 1.2rem;
+  font-size: 1.15rem;
 }
 
 .header-right {
   margin-left: auto;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex: 1;
   justify-content: flex-end;
   min-width: 0;
+  flex-wrap: wrap;
 }
 
-.source-input {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: 1;
-  max-width: 620px;
-}
-
-.source-input input[type='text'] {
-  flex: 1;
-  min-width: 0;
+.header-add-btn {
+  padding: 6px 12px;
+  font-size: 0.8rem;
 }
 
 .icon-btn {
@@ -75,23 +68,27 @@
 .player {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex: 1;
-  min-width: 0;
-  max-width: 660px;
+  min-width: 240px;
+  max-width: 780px;
 }
 
 .nudge {
-  width: 30px;
+  width: 32px;
   height: 26px;
-  border-radius: 4px;
+  border-radius: 5px;
   background: var(--inset-bg);
   color: var(--text-main);
   border: 1px solid var(--border-color);
   cursor: pointer;
-  font-size: 0.7rem;
+  font-size: 0.68rem;
   font-weight: 700;
   flex-shrink: 0;
+}
+
+.nudge:hover {
+  border-color: var(--primary);
 }
 
 .play-pause {
@@ -114,32 +111,62 @@
   fill: currentColor;
 }
 
+.player-middle {
+  flex: 1;
+  min-width: 120px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.time-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.time-display {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.now-next-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-tint);
+}
+
+.nn-now {
+  font-weight: 800;
+  color: var(--primary);
+}
+
+.nn-arrow,
+.nn-next {
+  color: var(--text-muted);
+}
+
 .scrub-area {
   position: relative;
   width: 100%;
-  height: 24px;
+  height: 26px;
   display: flex;
   align-items: center;
   background: var(--inset-bg);
-  border-radius: 4px;
-}
-
-.scrub-area app-waveform {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
-.scrub-area .progress-scrubber {
-  position: relative;
-  z-index: 2;
-  background: transparent !important;
-  margin: 0;
+  border-radius: 6px;
+  padding: 2px 4px;
 }
 
 .hover-tip {
   position: absolute;
-  bottom: 28px;
+  bottom: 30px;
   transform: translateX(-50%);
   background: var(--primary);
   color: var(--on-accent);
@@ -152,21 +179,70 @@
   z-index: 10;
 }
 
+.practice-mini {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.speed-select {
+  padding: 3px 6px;
+  font-size: 0.72rem;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+}
+
+.loop-btn {
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-color);
+  background: var(--inset-bg);
+  color: var(--text-muted);
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.loop-btn.active {
+  background: var(--accent-2);
+  border-color: var(--accent-2);
+  color: #ffffff;
+}
+
+.loop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-2);
+  background: color-mix(in srgb, var(--accent-2) 14%, transparent);
+  color: var(--text-main);
+  font-size: 0.68rem;
+  cursor: pointer;
+}
+
+.loop-chip svg {
+  width: 11px;
+  height: 11px;
+}
+
 .volume {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
 .volume svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   color: var(--text-muted);
 }
 
 .volume input {
-  width: 60px;
+  width: 56px;
 }
 
 /* ---------------------------------------------------------------- alerts */
@@ -189,14 +265,18 @@
 
 .alert span {
   flex: 1;
-  /* An export message carries a whole folder path; let it break anywhere. */
   overflow-wrap: anywhere;
 }
 
 .alert-success {
-  background: rgba(34, 197, 94, 0.1);
-  border: 1px solid rgba(34, 197, 94, 0.25);
+  background: rgba(34, 197, 94, 0.12);
+  border: 1px solid rgba(34, 197, 94, 0.28);
   color: #15803d;
+}
+
+[data-theme="dark"] .alert-success,
+[data-theme="oled"] .alert-success {
+  color: #86efac;
 }
 
 /* ---------------------------------------------------------- shared bits */
@@ -218,7 +298,7 @@
   align-items: center;
   justify-content: center;
   text-align: center;
-  gap: 10px;
+  gap: 12px;
 }
 
 .centred h2 {
@@ -226,8 +306,6 @@
   font-weight: 600;
 }
 
-/* A centring panel sizes its children to their contents, which would pull a
-   header's close button in beside the title instead of out to the edge. */
 .centred .panel-header {
   align-self: stretch;
   text-align: left;
@@ -237,6 +315,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   padding-bottom: 10px;
   margin-bottom: 14px;
   border-bottom: 1px solid var(--border-color);
@@ -263,22 +342,17 @@
   margin-top: 12px;
 }
 
-.panel-actions.top {
-  margin-top: 0;
-  margin-bottom: 12px;
-}
-
 input[type='text'],
 input[type='number'],
 select,
 textarea {
-  padding: 8px 12px;
+  padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid var(--border-color);
   background: var(--inset-bg);
   color: var(--text-main);
   font-family: var(--font-sans);
-  font-size: 0.88rem;
+  font-size: 0.86rem;
   outline: none;
 }
 
@@ -288,11 +362,87 @@ textarea:focus {
   border-color: var(--primary);
 }
 
+/* --------------------------------------------------------- landing / add */
+
+.landing-panel {
+  border: 2px dashed var(--border-color);
+  transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+.landing-panel.drag-over,
+.drop-zone.drag-over {
+  border-color: var(--primary);
+  background: var(--accent-tint);
+}
+
+.landing-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  max-width: 680px;
+  margin-top: 8px;
+}
+
+.landing-form input[type='text'] {
+  flex: 1;
+  min-width: 220px;
+}
+
+.landing-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+  margin-top: 6px;
+}
+
+.add-row {
+  display: flex;
+  gap: 8px;
+}
+
+.add-row input {
+  flex: 1;
+}
+
+.drop-zone {
+  border: 2px dashed var(--border-color);
+  border-radius: 12px;
+  padding: 20px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface-1);
+}
+
+.drop-zone svg {
+  width: 26px;
+  height: 26px;
+  color: var(--primary);
+}
+
+.selected-file-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+  font-size: 0.82rem;
+  font-family: var(--font-mono);
+}
+
 /* --------------------------------------------------------------- library */
 
 .library {
   flex: 1;
   min-height: 0;
+}
+
+.library-search {
+  flex: 1;
+  max-width: 340px;
 }
 
 .library-list {
@@ -315,7 +465,8 @@ textarea:focus {
   transition: all 0.15s ease;
 }
 
-.library-row:hover {
+.library-row:hover,
+.library-row.current {
   background: var(--hover-bg);
   border-color: var(--primary);
 }
@@ -355,6 +506,11 @@ textarea:focus {
   color: #15803d;
 }
 
+[data-theme="dark"] .stage-pill[data-state='done'],
+[data-theme="oled"] .stage-pill[data-state='done'] {
+  color: #86efac;
+}
+
 .stage-pill[data-state='running'] {
   background: var(--primary-glow);
   color: var(--primary);
@@ -362,7 +518,7 @@ textarea:focus {
 
 .stage-pill[data-state='failed'] {
   background: rgba(239, 68, 68, 0.15);
-  color: #b91c1c;
+  color: #dc2626;
 }
 
 .stage-pill[data-state='needs_input'] {
@@ -379,8 +535,6 @@ textarea:focus {
 
 /* --------------------------------------------------------- lyrics choice */
 
-/* Two cards when opened deliberately, three when a run stopped to ask -
-   auto-fit keeps either count filling the row without an empty cell. */
 .choice-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
@@ -419,9 +573,6 @@ textarea:focus {
 
 /* ------------------------------------------------------------ run page */
 
-/* A scrolling page with the card at its natural height. Top-aligned: the
-   running row is taller than the rest, and a centred card would bob up and
-   down as the run moves from step to step. */
 .run-page {
   flex: 1;
   min-height: 0;
@@ -433,8 +584,6 @@ textarea:focus {
   margin: 0 auto;
 }
 
-/* The Sync dialog: a lighter scrim than Settings, so the review it is
-   building from stays in view. */
 .run-backdrop {
   background: rgba(25, 27, 35, 0.22);
   backdrop-filter: blur(2px);
@@ -459,8 +608,8 @@ textarea:focus {
 .metadata-bar {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 8px 16px;
+  gap: 10px;
+  padding: 8px 14px;
   background: var(--surface-1);
   border: 1px solid var(--border-color);
   border-radius: 12px;
@@ -478,16 +627,22 @@ textarea:focus {
 }
 
 .chip {
-  font-size: 0.7rem;
+  font-size: 0.72rem;
   padding: 3px 8px;
   border-radius: 999px;
   background: var(--inset-bg);
   color: var(--text-muted);
 }
 
+.key-chip {
+  background: var(--accent-tint);
+  color: var(--primary);
+  font-weight: 600;
+}
+
 .metadata-bar .btn {
   padding: 5px 12px;
-  font-size: 0.75rem;
+  font-size: 0.76rem;
 }
 
 .panel {
@@ -523,14 +678,14 @@ textarea:focus {
 }
 
 .panel-body {
-  padding-top: 12px;
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
 /* ---------------------------------------------------------------- review */
 
-/* The review step: lyrics and chords side by side, corrected together, with
-   sync at the bottom. Both panes scroll independently so a long song does not
-   push the sync button off screen. */
 .review {
   display: flex;
   flex-direction: column;
@@ -561,8 +716,6 @@ textarea:focus {
   gap: 8px;
 }
 
-/* The chord grid is the tall one; cap both panes at the same height so the
-   two sides stay level however many bars the song has. */
 .pane-body > app-chord-grid {
   flex: 1;
   min-height: 0;
@@ -570,28 +723,24 @@ textarea:focus {
   overflow-y: auto;
 }
 
-/* .glass-panel is a full-height column; this one is a short toolbar row. */
 .review-actions {
   display: flex;
   flex-direction: row;
   align-items: center;
   height: auto;
-  gap: 12px;
-  padding: 10px 16px;
+  gap: 10px;
+  padding: 10px 14px;
   flex-wrap: wrap;
   position: sticky;
   bottom: 0;
   z-index: 2;
 }
 
-/* Sync is the one action that commits the review, so it carries more weight
-   than the re-run buttons beside it. */
 .review-actions .btn-primary {
-  min-width: 120px;
+  min-width: 110px;
   font-weight: 600;
 }
 
-/* One column when there is not room for two side by side. */
 @media (max-width: 1100px) {
   .review-panes {
     grid-template-columns: minmax(0, 1fr);
@@ -608,9 +757,69 @@ textarea:focus {
   resize: vertical;
 }
 
+/* --------------------------------------------------------- sheet & tools */
+
 .sheet-panel .panel-body {
-  max-height: 70vh;
+  max-height: 76vh;
   overflow-y: auto;
+}
+
+.app-container.stage-fullscreen .app-header {
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+}
+
+.app-container.stage-fullscreen .logo,
+.app-container.stage-fullscreen .header-add-btn {
+  display: none;
+}
+
+.app-container.stage-fullscreen .sheet-panel .panel-body {
+  max-height: calc(100vh - 140px);
+}
+
+.sheet-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.tool-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.tool-readout {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-weight: 700;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: var(--inset-bg);
+  border: 1px solid var(--border-color);
+}
+
+.capo-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.capo-label select {
+  padding: 4px 6px;
+  font-size: 0.75rem;
+}
+
+.btn.mini {
+  padding: 4px 9px;
+  font-size: 0.74rem;
 }
 
 .mode-toggle {
@@ -618,14 +827,14 @@ textarea:focus {
   gap: 2px;
   background: var(--surface-1);
   border: 1px solid var(--border-color);
-  border-radius: 6px;
+  border-radius: 7px;
   padding: 2px;
 }
 
 .mode-toggle .btn {
-  padding: 4px 12px;
+  padding: 4px 11px;
   font-size: 0.75rem;
-  border-radius: 4px;
+  border-radius: 5px;
 }
 
 /* --------------------------------------------------------------- modals */
@@ -633,7 +842,7 @@ textarea:focus {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.52);
   backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
@@ -648,7 +857,48 @@ textarea:focus {
   max-height: 90vh;
   height: auto;
   background: var(--bg-color);
-  padding: 24px;
+  padding: 22px;
+}
+
+.modal-sm {
+  max-width: 460px;
+}
+
+.shortcuts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 0.85rem;
+}
+
+.shortcuts-list > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.shortcuts-list > div:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+kbd {
+  display: inline-block;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border-color);
+  background: var(--inset-bg);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.theme-pills {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 
 .settings-body {
@@ -718,8 +968,6 @@ textarea:focus {
   position: relative;
   display: flex;
   align-items: center;
-  /* Lift the whole anchor, so the panel hanging off it sits over the sheet
-     rather than being painted into it. */
   z-index: 200;
 }
 
@@ -728,9 +976,6 @@ textarea:focus {
   background: var(--primary-glow);
 }
 
-/* Deliberately not .glass-panel: that class is for full-height panes and
-   carries height: 100%, which collapses a popover to the height of the button
-   it hangs from and spills its contents over the page. */
 .mixer-popover {
   position: absolute;
   top: calc(100% + 10px);
@@ -752,4 +997,14 @@ textarea:focus {
   width: 16px;
   height: 16px;
   flex: none;
+}
+
+@media (max-width: 760px) {
+  .practice-mini,
+  .volume {
+    display: none;
+  }
+  .player {
+    min-width: 0;
+  }
 }

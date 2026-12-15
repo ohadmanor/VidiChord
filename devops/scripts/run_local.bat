@@ -235,7 +235,7 @@ if errorlevel 1 (
 
 echo Installing madmom. This needs a C compiler and takes a minute.
 "%PY%" -m pip install --disable-pip-version-check --quiet setuptools wheel "cython>=3.0" "mido>=1.2.6"
-"%PY%" -m pip install --disable-pip-version-check --no-build-isolation --no-deps --force-reinstall "git+https://github.com/CPJKU/madmom.git"
+"%PY%" -m pip install --disable-pip-version-check --no-build-isolation --no-deps --force-reinstall "git+https://github.com/CPJKU/madmom.git@27f032e8947204902c675e5e341a3faf5dc86dae"
 if not errorlevel 1 "%PY%" -c "import madmom.features.downbeats"
 if errorlevel 1 (
     echo.

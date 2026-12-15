@@ -46,7 +46,10 @@ def normalize_word(word: str) -> str:
     word = _HEBREW_MARKS.sub("", word)
     word = strip_punctuation(word).lower().strip()
     word = word.translate(_FINAL_FORMS)
-    return word.translate(_OPTIONAL_VOWELS)
+    if len(word) <= 2:
+        return word
+    stripped = word.translate(_OPTIONAL_VOWELS)
+    return stripped if len(stripped) >= 2 else word
 
 
 def normalize_line(line: str) -> str:

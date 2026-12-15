@@ -120,20 +120,34 @@ def build(lyrics: LyricsDoc, chords: ChordsDoc) -> SheetDoc:
                 )
             )
 
-    # Lines that fell outside every bar (possible when chords are missing).
+    # Lines that fell outside every bar (e.g. past the last bar or when chords
+    # are missing) still keep any overlapping chords and section breaks.
     placed = {
         block.line_index for block in sheet.blocks if isinstance(block, LyricBlock)
     }
     for line in lyrics.lines:
         if line.index in placed:
             continue
+        starts_section = (
+            line.section_index is not None and line.section_index != open_section
+        )
+        if starts_section:
+            open_section = line.section_index
         sheet.blocks.append(
             LyricBlock(
-                chord_line="",
+                chord_line=render_chord_row(
+                    text=line.text,
+                    words=line.words,
+                    chords=_chords_in(chords.bars, line.time, line.end),
+                    start=line.time,
+                    end=line.end,
+                    rtl=lyrics.is_rtl,
+                ),
                 text=line.text,
                 start=line.time,
                 end=line.end,
                 line_index=line.index,
+                starts_section=starts_section,
             )
         )
 

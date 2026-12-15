@@ -118,30 +118,34 @@ def build_transition_matrix(states: list[str], config: FusionConfig) -> np.ndarr
 
     for i, state_i in enumerate(states):
         root_i, _quality_i = parsed[i]
+        off_diag = np.zeros(size, dtype=float)
         for j, state_j in enumerate(states):
+            if i == j:
+                continue
             if state_i == NO_CHORD or state_j == NO_CHORD:
-                matrix[i, j] = (
-                    weights.self_transition
-                    if state_i == state_j
-                    else (1.0 - weights.self_transition) / (size - 1)
-                )
+                off_diag[j] = 1.0
                 continue
 
             root_j, _quality_j = parsed[j]
-            if state_i == state_j:
-                matrix[i, j] = weights.self_transition
-            elif root_i == root_j:
-                matrix[i, j] = weights.same_root_diff_quality
+            if root_i == root_j:
+                off_diag[j] = weights.same_root_diff_quality
             else:
                 distance = _circle_distance(root_i, root_j)
                 if distance == 1:
-                    matrix[i, j] = weights.circle_of_fifths_dist_1
+                    off_diag[j] = weights.circle_of_fifths_dist_1
                 elif distance == 2:
-                    matrix[i, j] = weights.circle_of_fifths_dist_2
+                    off_diag[j] = weights.circle_of_fifths_dist_2
                 else:
-                    matrix[i, j] = weights.unrelated_chord
+                    off_diag[j] = weights.unrelated_chord
 
-    matrix /= matrix.sum(axis=1, keepdims=True)
+        stay = max(0.0, min(1.0, float(weights.self_transition)))
+        off_sum = float(off_diag.sum())
+        if off_sum > 0:
+            matrix[i] = off_diag * ((1.0 - stay) / off_sum)
+        else:
+            matrix[i] = 0.0
+        matrix[i, i] = stay
+
     return matrix
 
 
@@ -181,7 +185,7 @@ class _EmissionModel:
         for index, state in enumerate(self.states):
             if state == NO_CHORD:
                 continue
-            if self._triads[index] in diatonic:
+            if state in diatonic or self._triads[index] in diatonic:
                 weights[index] = prior.diatonic
             elif self._roots[index] in in_scale:
                 weights[index] = prior.same_root

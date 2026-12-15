@@ -264,25 +264,31 @@ def _title_variants(title: str) -> list[str]:
     return variants
 
 
+_NON_LATIN_SCRIPT = re.compile(r"[^\x00-\x7f]")
+
+
 def _lookup(
     context: StageContext, segments: list[dict], source: SourceDoc
 ) -> providers.LyricsMatch | None:
     """Search for official lyrics, most reliable signal first."""
     transcript_text = " ".join(str(s.get("text", "")) for s in segments)
+    expected_duration = source.duration if source.duration > 0 else None
 
     # 1. The title and artist we already know from the video metadata.
     for title in _title_variants(source.title) if source.title else []:
         query = f"{title} {source.artist}".strip()
         context.report(f"Searching LRClib for '{query}'...", None)
-        match = providers.fetch_lrclib(query)
+        match = providers.fetch_lrclib(query, expected_duration=expected_duration)
         if match is None and source.artist and source.artist != "Unknown":
-            match = providers.fetch_lrclib(title, expected_artist=source.artist)
+            match = providers.fetch_lrclib(
+                title, expected_artist=source.artist, expected_duration=expected_duration
+            )
         if match is None:
             # A database may hold only another artist's recording of the same
             # song, whose words are still the right ones - so the artist is
             # not required here. Overlap with the transcript is what decides
             # whether this is the same song at all.
-            match = providers.fetch_lrclib(title)
+            match = providers.fetch_lrclib(title, expected_duration=expected_duration)
         if match is not None:
             # Overlap with the transcript is required, never waived: a title
             # match with nothing sung behind it is how an instrumental cover
@@ -298,7 +304,7 @@ def _lookup(
     # 2. Phrases lifted from the transcript.
     for snippet in candidates:
         context.report(f"Searching LRClib for '{snippet}'...", None)
-        match = providers.fetch_lrclib(snippet)
+        match = providers.fetch_lrclib(snippet, expected_duration=expected_duration)
         if match is None:
             continue
         overlap = providers.check_overlap(transcript_text, match.lyrics)
@@ -306,15 +312,24 @@ def _lookup(
             context.report(f"Found '{match.title}' by {match.artist}.", None)
             return match
 
-    # 3. The open web. Genius pages also carry the section structure, and
-    #    overlap is not checked here because Whisper transcribes non-Latin
-    #    scripts phonetically, which drives the measure to near zero even for
-    #    a correct match.
+    # 3. The open web. Only search when words were actually heard: an empty or
+    #    pure-instrumental transcript must not blindly attach Genius lyrics.
+    if not transcript_text.strip():
+        return None
     queries = candidates or ([f"{source.artist} {source.title}"] if source.title else [])
     if queries:
         context.report("Searching the web for lyrics...", None)
         match = providers.search_web_lyrics(queries)
         if match is not None:
+            both_latin = (
+                not _NON_LATIN_SCRIPT.search(transcript_text)
+                and not _NON_LATIN_SCRIPT.search(match.lyrics)
+            )
+            if both_latin:
+                overlap = providers.check_overlap(transcript_text, match.lyrics)
+                if overlap < _MIN_OVERLAP_SNIPPET:
+                    context.report(f"Rejected weak web match ({overlap:.0%} overlap).", None)
+                    return None
             context.report(f"Found '{match.title}' on Genius.", None)
             return match
 
@@ -358,9 +373,14 @@ def _interpolate_missing(times: list[float | None], fallback_end: float) -> list
         if value is not None:
             filled[index] = value
 
-    # Before the first known value.
-    for index in range(known[0]):
-        filled[index] = filled[known[0]]
+    # Before the first known value: spread evenly between 0 and first known.
+    if known[0] > 0:
+        first_known = filled[known[0]]
+        lead_start = max(0.0, first_known - known[0] * 0.45) if first_known > 0 else 0.0
+        step = (first_known - lead_start) / known[0] if first_known > lead_start else 0.0
+        for index in range(known[0]):
+            filled[index] = lead_start + index * step
+
     # Between known values.
     for left, right in zip(known, known[1:]):
         gap = right - left
@@ -368,14 +388,36 @@ def _interpolate_missing(times: list[float | None], fallback_end: float) -> list
             step = (filled[right] - filled[left]) / gap
             for offset in range(1, gap):
                 filled[left + offset] = filled[left] + offset * step
+
     # After the last known value.
     tail_start = filled[known[-1]]
     remaining = len(times) - known[-1] - 1
     if remaining > 0:
-        step = max(0.2, (fallback_end - tail_start) / remaining)
+        room = max(0.0, fallback_end - tail_start)
+        step = room / remaining if room > 0 else 0.2
         for offset in range(1, remaining + 1):
-            filled[known[-1] + offset] = tail_start + offset * step
+            val = tail_start + offset * step
+            filled[known[-1] + offset] = min(fallback_end, val) if fallback_end > tail_start else val
     return filled
+
+
+def _retime_words_to_span(words: list[Word], target_start: float, target_end: float) -> None:
+    """Shift/rescale line words when authoritative LRC line timings override Whisper."""
+    if not words:
+        return
+    span = max(0.1, target_end - target_start)
+    orig_start = words[0].start
+    orig_span = max(0.0, words[-1].end - orig_start)
+    if orig_span <= 1e-6:
+        step = span / len(words)
+        for i, word in enumerate(words):
+            word.start = target_start + i * step
+            word.end = word.start + step
+        return
+    scale = span / orig_span
+    for word in words:
+        word.start = target_start + (word.start - orig_start) * scale
+        word.end = max(word.start, target_start + (word.end - orig_start) * scale)
 
 
 def _build_lines(
@@ -413,17 +455,28 @@ def _build_lines(
     built: list[LyricLine] = []
     for index, text in enumerate(lines):
         words = per_line[index]
-        if lrc_times is not None and index < len(lrc_times):
-            # LRC line timings are authoritative; they beat anything inferred.
+        used_lrc = lrc_times is not None and index < len(lrc_times)
+        if used_lrc:
             start = lrc_times[index]
+            if built and start < built[-1].time:
+                start = built[-1].time
+            next_lrc = (
+                lrc_times[index + 1]
+                if index + 1 < len(lrc_times) and lrc_times[index + 1] > start
+                else start + _TRAILING_LINE_SECONDS
+            )
+            end = min(next_lrc, start + _TRAILING_LINE_SECONDS)
+            _retime_words_to_span(words, start, end)
         elif words:
             start = words[0].start
+            end = words[-1].end
         elif built:
             start = built[-1].end
+            end = start + _TRAILING_LINE_SECONDS
         else:
             start = 0.0
+            end = start + _TRAILING_LINE_SECONDS
 
-        end = words[-1].end if words else start + _TRAILING_LINE_SECONDS
         built.append(
             LyricLine(index=index, time=start, end=max(end, start), text=text, words=words)
         )
@@ -434,29 +487,35 @@ def _build_lines(
     # every line to meet the next one instead would crowd a whole interlude's
     # worth of chords onto one short lyric.
     for index in range(len(built) - 1):
-        next_start = built[index + 1].time
+        next_start = max(built[index].time, built[index + 1].time)
         if next_start - built[index].end <= _MAX_GAP_TO_ABSORB:
             built[index].end = max(built[index].end, next_start)
-        built[index].end = min(built[index].end, next_start)
+        built[index].end = max(built[index].time, min(built[index].end, next_start))
 
     if built:
         built[-1].end = max(built[-1].end, built[-1].time + _TRAILING_LINE_SECONDS)
         if duration:
-            built[-1].end = min(built[-1].end, duration)
+            built[-1].end = max(built[-1].time, min(built[-1].end, duration))
 
     return built
 
 
-def _lrc_line_times(lrc: str, line_count: int) -> list[float] | None:
-    """Map LRC timestamps onto lyric lines, one for one."""
+def _lrc_line_times(lrc: str, lines_or_count: list[str] | int) -> list[float] | None:
+    """Map LRC timestamps onto lyric lines when the structure matches."""
     entries = providers.parse_lrc(lrc)
     if not entries:
         return None
-    times = [seconds for seconds, _text in entries]
-    if len(times) < line_count:
-        # Structure differs from the LRC; trust alignment instead.
-        return None
-    return times[:line_count]
+    line_count = lines_or_count if isinstance(lines_or_count, int) else len(lines_or_count)
+    if len(entries) != line_count:
+        if len(entries) < line_count:
+            return None
+        # Only slice when first and last lines agree closely with official lines.
+        if isinstance(lines_or_count, list) and line_count > 0:
+            from ..lyrics.normalize import normalize_line
+
+            if normalize_line(entries[0][1]) != normalize_line(lines_or_count[0]):
+                return None
+    return [seconds for seconds, _text in entries[:line_count]]
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +696,7 @@ def run(context: StageContext) -> None:
         return
 
     context.report(f"Timing {len(lines)} lines...", 75.0)
-    lrc_times = _lrc_line_times(lrc, len(lines)) if lrc else None
+    lrc_times = _lrc_line_times(lrc, lines) if lrc else None
     built = _build_lines(lines, raw_words, source.duration, lrc_times)
 
     for line in built:

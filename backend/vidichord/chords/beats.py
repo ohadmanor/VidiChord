@@ -57,7 +57,9 @@ class BeatGrid:
 
     def intervals(self) -> list[tuple[float, float]]:
         """One ``(start, end)`` span per beat; the last runs to end of audio."""
-        ends = self.times[1:] + [self.duration]
+        if not self.times:
+            return []
+        ends = self.times[1:] + [max(self.duration, self.times[-1])]
         return list(zip(self.times, ends))
 
     @property
@@ -114,6 +116,22 @@ def _extend_to_start(times: list[float], positions: list[int], meter: int) -> No
         times[0] = 0.0
 
 
+def _close_madmom_pools(*processors) -> None:
+    """Close/join any multiprocessing.Pool left open by madmom processors."""
+    for proc in processors:
+        if proc is None:
+            continue
+        pool = getattr(getattr(proc, "map", None), "__self__", None)
+        if pool is not None and hasattr(pool, "close"):
+            try:
+                pool.close()
+                pool.join()
+            except Exception:
+                pass
+        for sub in getattr(proc, "processors", ()) or ():
+            _close_madmom_pools(sub)
+
+
 def _track_downbeats(signal) -> tuple[list[float], list[int], int] | None:
     """Run madmom's downbeat tracker. Returns None if it is unavailable."""
     from ._madmom_compat import madmom
@@ -121,6 +139,8 @@ def _track_downbeats(signal) -> tuple[list[float], list[int], int] | None:
     if madmom is None:
         return None
 
+    rnn = None
+    processor = None
     try:
         from madmom.features.downbeats import (
             DBNDownBeatTrackingProcessor,
@@ -128,7 +148,8 @@ def _track_downbeats(signal) -> tuple[list[float], list[int], int] | None:
         )
 
         threads = _madmom_threads()
-        activations = RNNDownBeatProcessor(num_threads=threads)(signal)
+        rnn = RNNDownBeatProcessor(num_threads=threads)
+        activations = rnn(signal)
         processor = DBNDownBeatTrackingProcessor(
             beats_per_bar=list(SUPPORTED_METERS),
             fps=_FPS,
@@ -139,6 +160,8 @@ def _track_downbeats(signal) -> tuple[list[float], list[int], int] | None:
     except Exception as exc:  # pragma: no cover - model/runtime dependent
         print(f"Downbeat tracking failed: {exc}", file=sys.stderr)
         return None
+    finally:
+        _close_madmom_pools(rnn, processor)
 
     if result is None or len(result) < 4:
         return None
@@ -158,14 +181,18 @@ def _track_beats_only(signal) -> list[float] | None:
     if madmom is None:
         return None
 
+    rnn = None
     try:
         from madmom.features.beats import DBNBeatTrackingProcessor, RNNBeatProcessor
 
-        activations = RNNBeatProcessor(num_threads=_madmom_threads())(signal)
+        rnn = RNNBeatProcessor(num_threads=_madmom_threads())
+        activations = rnn(signal)
         beats = DBNBeatTrackingProcessor(fps=_FPS)(activations)
     except Exception as exc:  # pragma: no cover - model/runtime dependent
         print(f"Beat tracking failed: {exc}", file=sys.stderr)
         return None
+    finally:
+        _close_madmom_pools(rnn)
 
     return [float(b) for b in beats] if beats is not None and len(beats) >= 4 else None
 

@@ -196,3 +196,29 @@ def test_a_run_that_cannot_start_leaves_every_step_pending():
 
     assert snapshot["state"] == "failed"
     assert _states(snapshot) == ["pending", "pending"]
+
+
+def test_wait_for_snapshot_delivers_final_snapshot_on_completion(monkeypatch):
+    def run_stage(number, context):
+        context.report(f"stage {number}", 100.0)
+
+    monkeypatch.setattr(jobs, "run_stage", run_stage)
+    manager = JobManager()
+    job = manager.submit("song", (1,), _context)
+
+    seen = -1
+    updates = []
+    while True:
+        result = manager.wait_for_snapshot(job.job_id, seen, timeout=2.0)
+        assert result is not None
+        version, snapshot, finished = result
+        if version != seen:
+            seen = version
+            updates.append(snapshot)
+        if finished:
+            break
+
+    assert updates
+    assert updates[-1]["state"] == "done"
+    assert finished is True
+    assert manager.wait_for_snapshot("missing", -1, timeout=0.05) is None

@@ -16,6 +16,7 @@ import sys
 import threading
 import time
 import types
+import wave
 import zipfile
 from pathlib import Path
 
@@ -216,7 +217,11 @@ def test_the_check_runs_again_as_a_youtube_download_starts(source_checkout, tmp_
 
 def test_a_local_file_is_not_a_reason_to_ask(source_checkout, tmp_path):
     song = tmp_path / "Artist - Title.wav"
-    song.write_bytes(b"RIFF")
+    with wave.open(str(song), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(44100)
+        wav.writeframes(b"\x00\x00" * 441)
     source_checkout.setattr(
         ytdlp_update, "ensure_current", lambda report=None: pytest.fail("asked")
     )
@@ -788,9 +793,14 @@ def test_the_real_yt_dlp_survives_being_reloaded():
     release carries it.
     """
     pytest.importorskip("yt_dlp")
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    }
     result = subprocess.run(
         [sys.executable, "-c", _RELOAD_FOR_REAL, str(BACKEND)],
-        capture_output=True, text=True, timeout=120,
+        capture_output=True, text=True, timeout=120, env=env,
     )
 
     assert result.returncode == 0, result.stderr
@@ -1077,3 +1087,11 @@ def test_a_faltering_connection_is_still_retried_before_any_of_this(
 
     assert _download(tmp_path).is_file()
     assert len(youtube.seen) == 2
+
+
+def test_unpack_rejects_backslash_zip_slip(tmp_path):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(r"yt_dlp\..\..\evil.txt", "owned")
+    with pytest.raises(RuntimeError, match="unsafe path"):
+        ytdlp_update._unpack(buf.getvalue(), tmp_path)

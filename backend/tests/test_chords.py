@@ -204,3 +204,38 @@ class TestCleanup:
         metrics = cleanup.measure([])
         assert metrics.total_beats == 0
         assert metrics.changes_per_bar == 0.0
+
+    def test_minimum_duration_does_not_absorb_chord_into_silence_when_other_neighbor_is_a_chord(self):
+        cleaned = cleanup.enforce_minimum_duration([NO_CHORD, "C", "G", "G"], min_beats=2)
+        assert cleaned == [NO_CHORD, "G", "G", "G"]
+
+
+class TestFusionAndEngines:
+    def test_transition_matrix_self_transition_matches_weight(self):
+        import numpy as np
+
+        cfg = fusion.FusionConfig()
+        states = vocabulary.all_states()[:10]
+        matrix = fusion.build_transition_matrix(states, cfg)
+
+        assert np.allclose(matrix.sum(axis=1), 1.0)
+        assert np.allclose(np.diag(matrix), cfg.transition_probabilities.self_transition)
+
+    def test_key_weights_give_diatonic_boost_to_diminished_and_dominant_seventh(self):
+        cfg = fusion.FusionConfig()
+        states = ["Am", "Bdim", "E7", "Cm", "F#m", NO_CHORD]
+        emission = fusion._EmissionModel(states, cfg, key="A minor")
+        weights = dict(zip(states, emission.key_weights))
+
+        assert weights["Bdim"] == pytest.approx(cfg.key_prior.diatonic)
+        assert weights["E7"] == pytest.approx(cfg.key_prior.diatonic)
+        assert weights["F#m"] == pytest.approx(cfg.key_prior.foreign)
+
+    def test_smooth_essentia_frames_normalizes_enharmonics_and_preserves_silence(self):
+        from vidichord.chords import engines
+
+        labels = ["D#m"] * 6 + [NO_CHORD] * 6
+        smoothed = engines.smooth_essentia_frames(labels)
+        assert len(smoothed) == len(labels)
+        assert smoothed[0] == "Ebm"
+        assert smoothed[-1] == NO_CHORD

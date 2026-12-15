@@ -1,18 +1,40 @@
-import { CommonModule } from '@angular/common';
-import { Component, OnDestroy, OnInit, effect } from '@angular/core';
+import {
+  ChangeDetectionStrategy,
+  Component,
+  HostListener,
+  OnDestroy,
+  OnInit,
+  computed,
+  effect,
+  inject,
+  signal,
+} from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import {
   LucideAlertCircle,
+  LucideCopy,
+  LucideDownload,
   LucideFileText,
+  LucideHelpCircle,
   LucideLayers,
+  LucideMaximize2,
+  LucideMinimize2,
+  LucideMoon,
   LucideMusic,
   LucidePause,
   LucidePlay,
+  LucidePlus,
+  LucidePrinter,
+  LucideRepeat,
   LucideSettings,
   LucideSliders,
+  LucideSun,
+  LucideTrash2,
+  LucideUpload,
   LucideVolume2,
   LucideX,
 } from '@lucide/angular';
+import { ChordDiagramsComponent } from './components/chord-diagrams/chord-diagrams.component';
 import { ChordGridComponent } from './components/chord-grid/chord-grid.component';
 import { RunProgressComponent } from './components/run-progress/run-progress.component';
 import {
@@ -33,14 +55,16 @@ import { StemMixerComponent } from './components/stem-mixer/stem-mixer.component
 import { WaveformComponent } from './components/waveform/waveform.component';
 import {
   AppConfig,
+  Bar,
   ChordsDoc,
   CleanupConfig,
   DEFAULT_CLEANUP,
   DEFAULT_FUSION,
   FusionConfig,
   Job,
-  LyricBlock,
   LyricsDoc,
+  NO_CHORD,
+  STEM_NAMES,
   SheetBlock,
   SheetDoc,
   SongDetail,
@@ -50,33 +74,26 @@ import {
   StageName,
   StemName,
   StemsDoc,
-  STEM_NAMES,
 } from './models/artifacts';
 import { ApiService } from './services/api.service';
 import { AudioService } from './services/audio.service';
+import {
+  displayChord,
+  prefersFlatsForKey,
+  renderChordPro,
+  renderSheetText,
+  transposeKey,
+} from './utils/chords';
 
 const MIXER_STORAGE_PREFIX = 'vidiChordMixer:';
 const FUSION_STORAGE_KEY = 'vidiChordFusionConfig';
 const CLEANUP_STORAGE_KEY = 'vidiChordCleanupConfig';
 const TUNING_VERSION_KEY = 'vidiChordTuningVersion';
-
-/**
- * Bump whenever the shipped chord-detection defaults change.
- *
- * The stored tuning is sent to the backend on every run, so it wins over the
- * backend's own defaults. Without this stamp anyone who had opened the app
- * before an upgrade would keep the old values forever - seeing stale numbers
- * in Settings and, worse, silently still getting the old behaviour.
- */
+const THEME_STORAGE_KEY = 'vidiChordTheme';
 const TUNING_VERSION = '1.0.4';
 
-/**
- * Overlay stored tuning on the defaults, one level into the nested groups.
- *
- * A plain spread would replace a whole group (`emission_weights` and friends)
- * with the stored copy, so any field added to that group since would come back
- * undefined and reach the backend as a missing weight.
- */
+type ThemeName = 'light' | 'dark' | 'sepia' | 'oled';
+
 function mergeTuning<T extends object>(defaults: T, stored: any): T {
   if (!stored || typeof stored !== 'object') return defaults;
   const merged: any = { ...defaults };
@@ -90,22 +107,12 @@ function mergeTuning<T extends object>(defaults: T, stored: any): T {
   return merged;
 }
 
-/**
- * What to say when the paused run's own words are not to be had.
- *
- * The pipeline writes its reason onto the manifest, but a run interrupted
- * mid-flight may leave none, so the panel still needs something to explain
- * itself with.
- */
 const DEFAULT_CHOICE_REASON =
   'No lyrics were found for this song. Use the transcript, paste the lyrics, ' +
   'or mark the song instrumental.';
 
-/** How long a finished or paused run stays on screen before the next one. */
 const RUN_DONE_BEAT_MS = 900;
-/** Sync never just flashes: it shows for at least this long... */
 const SYNC_MIN_MS = 1000;
-/** ...and holds its finished state for at least this long. */
 const SYNC_DONE_BEAT_MS = 600;
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -113,7 +120,7 @@ const NEXT_TEXT =
   'Next, the lyrics and chords open side by side for you to check. Sync then builds the song sheet.';
 
 type LyricsChoice = 'ai' | 'manual' | 'instrumental';
-type RunKind = 'add' | 'rerun' | 'stems' | 'choice' | 'resume';
+type RunKind = 'add' | 'upload' | 'rerun' | 'stems' | 'choice' | 'resume';
 
 const RERUN_HEADINGS: Record<number, string> = {
   1: 'Adding your song',
@@ -127,149 +134,166 @@ const CHOICE_HEADINGS: Record<LyricsChoice, string> = {
   instrumental: 'Making a chords-only sheet',
 };
 
-/** A run on screen: the steps it works through, and how it ended. */
 interface RunView {
   kind: RunKind;
   heading: string;
   songTitle: string;
   songArtist: string;
-  /** The client-side "Find the video" row of an add, before any job exists. */
   lookup: ProgressStep | null;
-  /** The lookup, if there is one, then the job's own rows. */
   steps: ProgressStep[];
   outcome: RunOutcome;
   lyricsMode: LyricsMode;
-  /** The lyrics answer a choice run was started with, for Try again. */
   choice: LyricsChoice | null;
 }
 
-/**
- * Application shell.
- *
- * Chord and lyric alignment now happens in the backend pipeline, so this
- * component's job is limited to driving it: start a run, follow its progress,
- * load the resulting artifacts, and write edits back.
- */
 @Component({
   selector: 'app-root',
   standalone: true,
+  // Angular 22 defaults to OnPush; async fetch/SSE mutations in the shell require Eager checking.
+  changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
-    CommonModule,
     FormsModule,
-    WaveformComponent,
-    SheetViewComponent,
     ChordGridComponent,
+    SheetViewComponent,
+    ChordDiagramsComponent,
+    WaveformComponent,
     StemMixerComponent,
     RunProgressComponent,
-    LucideMusic,
-    LucideLayers,
-    LucideFileText,
-    LucidePlay,
-    LucidePause,
-    LucideVolume2,
     LucideAlertCircle,
+    LucideCopy,
+    LucideDownload,
+    LucideFileText,
+    LucideHelpCircle,
+    LucideLayers,
+    LucideMaximize2,
+    LucideMinimize2,
+    LucideMoon,
+    LucideMusic,
+    LucidePause,
+    LucidePlay,
+    LucidePlus,
+    LucidePrinter,
+    LucideRepeat,
     LucideSettings,
     LucideSliders,
+    LucideSun,
+    LucideTrash2,
+    LucideUpload,
+    LucideVolume2,
     LucideX,
   ],
   templateUrl: './app.component.html',
   styleUrls: ['./app.component.css'],
 })
 export class AppComponent implements OnInit, OnDestroy {
+  readonly audioService = inject(AudioService);
+  private readonly api = inject(ApiService);
+
   // --- current song --------------------------------------------------------
   songId = '';
-  lyrics: LyricsDoc | null = null;
-  chords: ChordsDoc | null = null;
-  sheet: SheetDoc | null = null;
-  /** What separation produced, or why it produced nothing. Null before stage 5. */
+  private readonly _lyrics = signal<LyricsDoc | null>(null);
+  get lyrics(): LyricsDoc | null { return this._lyrics(); }
+  set lyrics(value: LyricsDoc | null) { this._lyrics.set(value); }
+
+  private readonly _chords = signal<ChordsDoc | null>(null);
+  get chords(): ChordsDoc | null { return this._chords(); }
+  set chords(value: ChordsDoc | null) { this._chords.set(value); }
+
+  private readonly _sheet = signal<SheetDoc | null>(null);
+  get sheet(): SheetDoc | null { return this._sheet(); }
+  set sheet(value: SheetDoc | null) { this._sheet.set(value); }
+
   stems: StemsDoc | null = null;
+  peaks: number[] = [];
   showMixer = false;
 
-  /** The stage pills, in the order the stages actually run. */
   readonly stageOrder = STAGE_ORDER;
   readonly stageInitials = STAGE_INITIALS;
 
-  // --- run state -----------------------------------------------------------
+  // --- add song & source state ---------------------------------------------
+  showAddModal = false;
   youtubeUrl = '';
+  selectedFile: File | null = null;
+  isDraggingFile = false;
+  private lastUploadFile: File | null = null;
+
+  // --- run state -----------------------------------------------------------
   job: Job | null = null;
   error = '';
   success = '';
   busy = false;
-  /**
-   * Set while the request that adds a song is in flight - before there is a
-   * job to show. It reads the video's details first, and just after start-up
-   * it may also wait for yt-dlp to finish updating, so it can take a while.
-   */
   starting = false;
-  /**
-   * The run on screen, step by step. Set from the click that starts it until
-   * the next screen shows, or until it is closed after failing - so it
-   * outlives the job, and the screen is decided by it rather than by
-   * isRunning. Buttons are still disabled by isRunning and `starting`.
-   */
   run: RunView | null = null;
-  /** Sync's own steps, shown over the review while it saves and lays out. */
   syncRun: { steps: ProgressStep[]; outcome: RunOutcome } | null = null;
-  /** Bumped whenever a run view begins or ends, so a stale pause does nothing. */
   private runToken = 0;
-  /** The song's names before any lyrics exist, from adding or opening it. */
+  private songLoadToken = 0;
+  private peaksAbort: AbortController | null = null;
   private knownTitle = '';
   private knownArtist = '';
-  /** The song whose audio the player has been given, once it existed. */
   private audioLoadedFor = '';
 
   // --- library -------------------------------------------------------------
-  library: SongSummary[] = [];
+  private readonly _library = signal<SongSummary[]>([]);
+  get library(): SongSummary[] { return this._library(); }
+  set library(value: SongSummary[]) { this._library.set(value); }
+
+  private readonly _libraryQuery = signal('');
+  get libraryQuery(): string { return this._libraryQuery(); }
+  set libraryQuery(value: string) { this._libraryQuery.set(value); }
+
   showLibrary = false;
 
   // --- lyrics choice modal -------------------------------------------------
   showChoiceModal = false;
   manualLyrics = '';
   selectedLanguage = 'auto';
-  /** Why the panel is open, in the pipeline's own words when it has any. */
   choiceReason = '';
-  /**
-   * True when the panel is a free choice rather than a stalled run waiting to
-   * be answered. It decides both what the panel offers - a stalled run can
-   * still fall back to the transcript, a finished song has nothing to fall
-   * back to - and what going through with it costs.
-   *
-   * Derived from the song, not from how the panel was opened: dismissing a
-   * stalled run's panel and reaching for it again must not turn the transcript
-   * option off.
-   */
+  lyricsNeedsInput = false;
+  choiceSubmitting = false;
+
   get choiceIsVoluntary(): boolean {
     return !this.lyricsNeedsInput;
   }
-  /** Whether stage 2 is parked waiting to be told what the lyrics are. */
-  lyricsNeedsInput = false;
-  /** Set while a choice is being submitted, so it cannot be submitted twice. */
-  choiceSubmitting = false;
 
-  // --- editors -------------------------------------------------------------
-  /**
-   * Which half of the workflow is on screen.
-   *
-   * A run stops once the chords are in and lands on `review`, where the lyrics
-   * and the chords sit side by side and can be corrected. Sync lays out the
-   * sheet from them and moves to `sheet`.
-   */
+  // --- editors, transpose, practice & theme --------------------------------
   view: 'review' | 'sheet' = 'review';
   sheetMode: 'view' | 'edit' = 'view';
-  /** Plain-text mirror of the lyrics document, for bulk editing. */
   lyricsText = '';
-  /** Edits made in the review panes but not yet written to disk. */
   dirty = false;
   syncing = false;
   isExporting = false;
-  /** Sheet edits being saved, one after another, so they land in order and
-   *  an export can wait for the last of them. */
   private sheetSaves: Promise<void> = Promise.resolve();
-  /** Set when the last sheet edit could not be saved: the sheet on screen is
-   *  then not the sheet on disk, and an export would quietly write the old one. */
   private sheetUnsaved = false;
-  /** Whether the settings shown are the real ones, read from the server. */
   configLoaded = false;
+
+  private readonly _transpose = signal(0);
+  get transpose(): number { return this._transpose(); }
+  set transpose(value: number) { this._transpose.set(value); }
+
+  private readonly _capo = signal(0);
+  get capo(): number { return this._capo(); }
+  set capo(value: number) { this._capo.set(value); }
+
+  private readonly _preferFlats = signal<boolean | null>(null);
+  get preferFlats(): boolean | null { return this._preferFlats(); }
+  set preferFlats(value: boolean | null) { this._preferFlats.set(value); }
+
+  followScroll = true;
+  sheetFontScale = 1.0;
+  showDiagrams = false;
+  stageFullscreen = false;
+  showShortcuts = false;
+  loopPointA: number | null = null;
+
+  theme: ThemeName = 'light';
+  readonly themes: { id: ThemeName; label: string }[] = [
+    { id: 'light', label: 'Light' },
+    { id: 'dark', label: 'Dark' },
+    { id: 'sepia', label: 'Sepia' },
+    { id: 'oled', label: 'OLED' },
+  ];
+  readonly speedOptions = [0.5, 0.75, 0.85, 1.0, 1.25];
+  readonly capoOptions = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
   // --- settings ------------------------------------------------------------
   showSettingsModal = false;
@@ -292,14 +316,10 @@ export class AppComponent implements OnInit, OnDestroy {
   hoverTimeText = '';
 
   private stopWatching: (() => void) | null = null;
+  private flashTimer: ReturnType<typeof setTimeout> | undefined;
+  private settingsCloseTimer: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(public audioService: AudioService, private api: ApiService) {
-    effect(() => {
-      this.audioService.setVolume(this.audioService.volume());
-    }, { allowSignalWrites: true });
-
-    // Remember where the faders were left, per song. Reading the three
-    // signals is what subscribes this to every move of them.
+  constructor() {
     effect(() => {
       const state = {
         levels: this.audioService.levels(),
@@ -310,12 +330,13 @@ export class AppComponent implements OnInit, OnDestroy {
       try {
         localStorage.setItem(MIXER_STORAGE_PREFIX + this.songId, JSON.stringify(state));
       } catch {
-        // A full or disabled store is no reason to stop playing.
+        // Ignore quota / storage errors.
       }
     });
   }
 
   async ngOnInit(): Promise<void> {
+    this.restoreTheme();
     this.restoreTuning();
     try {
       this.config = await this.api.getConfig();
@@ -327,7 +348,110 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    clearTimeout(this.flashTimer);
+    clearTimeout(this.settingsCloseTimer);
     this.stopWatching?.();
+    this.peaksAbort?.abort();
+  }
+
+  @HostListener('window:beforeunload', ['$event'])
+  onBeforeUnload(event: BeforeUnloadEvent): void {
+    if ((this.dirty && this.view === 'review') || this.sheetUnsaved) {
+      event.preventDefault();
+    }
+  }
+
+  @HostListener('document:pointerdown', ['$event'])
+  onDocumentPointerDown(event: PointerEvent): void {
+    if (!this.showMixer) return;
+    const target = event.target as HTMLElement | null;
+    if (target && !target.closest('.mixer-anchor')) {
+      this.showMixer = false;
+    }
+  }
+
+  @HostListener('document:keydown', ['$event'])
+  onDocumentKeydown(event: KeyboardEvent): void {
+    if (event.key === 'Escape') {
+      if (this.showShortcuts) { this.showShortcuts = false; return; }
+      if (this.showAddModal) { this.showAddModal = false; return; }
+      if (this.showSettingsModal) { this.showSettingsModal = false; return; }
+      if (this.showMixer) { this.showMixer = false; return; }
+      if (this.showChoiceModal && this.choiceIsVoluntary) { this.dismissChoice(); return; }
+      if (this.stageFullscreen) { this.stageFullscreen = false; return; }
+      return;
+    }
+
+    const target = event.target as HTMLElement | null;
+    const isEditing = !!target && (
+      target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable
+    );
+    if (isEditing) return;
+
+    if (event.key === '?') {
+      event.preventDefault();
+      this.showShortcuts = !this.showShortcuts;
+      return;
+    }
+
+    if (!this.songId) return;
+
+    if (event.code === 'Space') {
+      event.preventDefault();
+      this.togglePlayPause();
+    } else if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      this.audioService.seekRelative(event.shiftKey ? -0.5 : -5);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      this.audioService.seekRelative(event.shiftKey ? 0.5 : 5);
+    } else if (event.key === '[') {
+      event.preventDefault();
+      this.markLoopA();
+    } else if (event.key === ']') {
+      event.preventDefault();
+      this.markLoopB();
+    } else if (event.key.toLowerCase() === 'l') {
+      event.preventDefault();
+      this.toggleLoopActiveBar();
+    }
+  }
+
+  // --- theme ---------------------------------------------------------------
+
+  private restoreTheme(): void {
+    try {
+      const saved = localStorage.getItem(THEME_STORAGE_KEY) as ThemeName | null;
+      if (saved && this.themes.some((t) => t.id === saved)) {
+        this.applyTheme(saved, false);
+        return;
+      }
+    } catch {
+      // Ignore unavailable storage.
+    }
+    this.applyTheme('light', false);
+  }
+
+  applyTheme(theme: ThemeName, persist = true): void {
+    this.theme = theme;
+    if (typeof document !== 'undefined') {
+      document.documentElement.setAttribute('data-theme', theme);
+    }
+    if (persist) {
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, theme);
+      } catch {
+        // Ignore storage error.
+      }
+    }
+  }
+
+  cycleTheme(): void {
+    const idx = this.themes.findIndex((t) => t.id === this.theme);
+    this.applyTheme(this.themes[(idx + 1) % this.themes.length].id);
   }
 
   // --- helpers -------------------------------------------------------------
@@ -336,9 +460,6 @@ export class AppComponent implements OnInit, OnDestroy {
     return err instanceof Error ? err.message : String(err);
   }
 
-  private flashTimer: ReturnType<typeof setTimeout> | undefined;
-
-  /** Show a success message for `ms`. A new one replaces it, with its own full time. */
   private flash(message: string, ms = 3500): void {
     clearTimeout(this.flashTimer);
     this.success = message;
@@ -350,49 +471,52 @@ export class AppComponent implements OnInit, OnDestroy {
     this.success = '';
   }
 
-  private restoreTuning(): void {
-    // Tuning saved before the current defaults were measured is discarded
-    // rather than merged: keeping it would quietly override the new defaults
-    // on every run. Deliberate edits are worth preserving, a stale copy of a
-    // superseded default is not.
-    if (localStorage.getItem(TUNING_VERSION_KEY) !== TUNING_VERSION) {
-      localStorage.removeItem(FUSION_STORAGE_KEY);
-      localStorage.removeItem(CLEANUP_STORAGE_KEY);
-      localStorage.setItem(TUNING_VERSION_KEY, TUNING_VERSION);
-      return;
+  private confirmDiscardChanges(): boolean {
+    if ((this.dirty && this.view === 'review') || this.sheetUnsaved) {
+      return window.confirm('You have unsaved edits on this song. Discard them and continue?');
     }
+    return true;
+  }
 
-    for (const [key, target] of [
-      [FUSION_STORAGE_KEY, 'fusion'],
-      [CLEANUP_STORAGE_KEY, 'cleanup'],
-    ] as const) {
-      const stored = localStorage.getItem(key);
-      if (!stored) continue;
-      try {
-        (this as any)[target] = mergeTuning((this as any)[target], JSON.parse(stored));
-      } catch {
-        localStorage.removeItem(key);
+  private restoreTuning(): void {
+    try {
+      if (localStorage.getItem(TUNING_VERSION_KEY) !== TUNING_VERSION) {
+        localStorage.removeItem(FUSION_STORAGE_KEY);
+        localStorage.removeItem(CLEANUP_STORAGE_KEY);
+        localStorage.setItem(TUNING_VERSION_KEY, TUNING_VERSION);
+        return;
       }
+      for (const [key, target] of [
+        [FUSION_STORAGE_KEY, 'fusion'],
+        [CLEANUP_STORAGE_KEY, 'cleanup'],
+      ] as const) {
+        const stored = localStorage.getItem(key);
+        if (!stored) continue;
+        try {
+          (this as any)[target] = mergeTuning((this as any)[target], JSON.parse(stored));
+        } catch {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // Ignore inaccessible localStorage.
     }
   }
 
   private persistTuning(): void {
-    localStorage.setItem(FUSION_STORAGE_KEY, JSON.stringify(this.fusion));
-    localStorage.setItem(CLEANUP_STORAGE_KEY, JSON.stringify(this.cleanup));
-    localStorage.setItem(TUNING_VERSION_KEY, TUNING_VERSION);
+    try {
+      localStorage.setItem(FUSION_STORAGE_KEY, JSON.stringify(this.fusion));
+      localStorage.setItem(CLEANUP_STORAGE_KEY, JSON.stringify(this.cleanup));
+      localStorage.setItem(TUNING_VERSION_KEY, TUNING_VERSION);
+    } catch {
+      // Ignore quota / security errors.
+    }
   }
 
   get isRunning(): boolean {
     return this.job?.state === 'queued' || this.job?.state === 'running';
   }
 
-  /**
-   * Title and artist for the header.
-   *
-   * The sheet does not exist until the first sync, so during review these come
-   * from the lyrics. Kept out of the template: chained `?.` reads in one
-   * expression hit an Angular 18 codegen bug that throws while rendering.
-   */
   get displayTitle(): string {
     return this.sheet?.title || this.lyrics?.title || this.songId;
   }
@@ -401,12 +525,267 @@ export class AppComponent implements OnInit, OnDestroy {
     return this.sheet?.artist || this.lyrics?.artist || '';
   }
 
-  /** Text direction for the lyrics editor. A getter for the same reason. */
   get lyricsDir(): 'rtl' | 'ltr' {
     return this.lyrics?.language === 'he' ? 'rtl' : 'ltr';
   }
 
-  // --- the run on screen ---------------------------------------------------
+  private readonly _filteredLibrary = computed<SongSummary[]>(() => {
+    const list = this._library();
+    const q = this._libraryQuery().trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (s) =>
+        s.title.toLowerCase().includes(q) ||
+        s.artist.toLowerCase().includes(q) ||
+        s.song_id.toLowerCase().includes(q)
+    );
+  });
+
+  get filteredLibrary(): SongSummary[] {
+    return this._filteredLibrary();
+  }
+
+  get effectiveShift(): number {
+    return this._transpose() - this._capo();
+  }
+
+  private readonly _effectiveFlats = computed<boolean>(() => {
+    const explicit = this._preferFlats();
+    if (explicit !== null) return explicit;
+    const rawKey = this._sheet()?.key || this._chords()?.key || '';
+    return prefersFlatsForKey(transposeKey(rawKey, this._transpose() - this._capo()));
+  });
+
+  get effectiveFlats(): boolean {
+    return this._effectiveFlats();
+  }
+
+  private readonly _displayedKey = computed<string>(() => {
+    const rawKey = this._sheet()?.key || this._chords()?.key || '';
+    if (!rawKey) return '';
+    return transposeKey(rawKey, this._transpose(), this._effectiveFlats());
+  });
+
+  get displayedKey(): string {
+    return this._displayedKey();
+  }
+
+  private readonly _songChordsList = computed<string[]>(() => {
+    const t = this._transpose();
+    const c = this._capo();
+    const flats = this._effectiveFlats();
+    const chordsDoc = this._chords();
+    if (chordsDoc?.bars.length) {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const bar of chordsDoc.bars) {
+        for (const beat of bar.beats) {
+          if (!beat.chord || beat.chord === NO_CHORD) continue;
+          const label = displayChord(beat.chord, t, c, flats);
+          if (!seen.has(label)) {
+            seen.add(label);
+            out.push(label);
+          }
+        }
+      }
+      return out;
+    }
+    const sheetDoc = this._sheet();
+    if (!sheetDoc) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const block of sheetDoc.blocks) {
+      const row = block.type === 'lyric' ? block.chord_line : block.text;
+      const tokens = row.match(/\b[A-G](?:#|b)?[^\s/]*(?:\/[A-G](?:#|b)?)?/g) ?? [];
+      for (const tok of tokens) {
+        const label = displayChord(tok, t, c, flats);
+        if (label && !seen.has(label)) {
+          seen.add(label);
+          out.push(label);
+        }
+      }
+    }
+    return out;
+  });
+
+  get songChordsList(): string[] {
+    return this._songChordsList();
+  }
+
+  private readonly _flatBeats = computed(() =>
+    (this._chords()?.bars ?? []).flatMap((b) => b.beats)
+  );
+
+  private readonly _nowAndNextChords = computed<{ now: string; next: string }>(() => {
+    const flat = this._flatBeats();
+    if (!flat.length) return { now: '', next: '' };
+    const t = this.audioService.currentTime();
+    const transpose = this._transpose();
+    const capo = this._capo();
+    const flats = this._effectiveFlats();
+    let idx = -1;
+    for (let i = flat.length - 1; i >= 0; i--) {
+      if (flat[i].start <= t) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      const firstReal = flat.find((b) => b.chord && b.chord !== NO_CHORD);
+      return {
+        now: '',
+        next: firstReal ? displayChord(firstReal.chord, transpose, capo, flats) : '',
+      };
+    }
+    const curRaw = flat[idx].chord;
+    const now = curRaw && curRaw !== NO_CHORD
+      ? displayChord(curRaw, transpose, capo, flats)
+      : '';
+    let next = '';
+    for (let j = idx + 1; j < flat.length; j++) {
+      const cand = flat[j].chord;
+      if (cand && cand !== NO_CHORD && cand !== curRaw) {
+        next = displayChord(cand, transpose, capo, flats);
+        break;
+      }
+    }
+    return { now, next };
+  });
+
+  get nowAndNextChords(): { now: string; next: string } {
+    return this._nowAndNextChords();
+  }
+
+  // --- transpose & practice tools ------------------------------------------
+
+  shiftTranspose(delta: number): void {
+    const raw = (this.transpose + delta) % 12;
+    this.transpose = raw;
+  }
+
+  resetTransposeAndCapo(): void {
+    this.transpose = 0;
+    this.capo = 0;
+    this.preferFlats = null;
+  }
+
+  toggleEnharmonic(): void {
+    this.preferFlats = !this.effectiveFlats;
+  }
+
+  changeFontScale(delta: number): void {
+    this.sheetFontScale = Math.round(Math.max(0.75, Math.min(1.6, this.sheetFontScale + delta)) * 100) / 100;
+  }
+
+  markLoopA(): void {
+    if (!this.songId) return;
+    const t = this.audioService.currentTime();
+    this.loopPointA = t;
+    const current = this.audioService.loopRange();
+    if (current && current.end > t + 0.1) {
+      this.audioService.setLoop(t, current.end, 'A–B Loop');
+    } else {
+      this.flash(`Loop point A set at ${this.formatTime(t)} — press ] to set B.`, 2200);
+    }
+  }
+
+  markLoopB(): void {
+    if (!this.songId) return;
+    const b = this.audioService.currentTime();
+    const a = this.loopPointA ?? Math.max(0, b - 4);
+    const start = Math.min(a, b);
+    const end = Math.max(a, b);
+    if (end - start < 0.2) {
+      this.flash('Move the playhead at least 0.2s from A before setting B.', 2200);
+      return;
+    }
+    this.loopPointA = start;
+    this.audioService.setLoop(start, end, 'A–B Loop');
+  }
+
+  loopBar(bar: Bar): void {
+    this.loopPointA = bar.start;
+    this.audioService.setLoop(bar.start, bar.end, `Bar ${bar.index}`);
+  }
+
+  toggleLoopActiveBar(): void {
+    if (this.audioService.loopRange()) {
+      this.audioService.clearLoop();
+      this.loopPointA = null;
+      return;
+    }
+    const bars = this.chords?.bars ?? [];
+    const t = this.audioService.currentTime();
+    const bar = [...bars].reverse().find((b) => b.start <= t) ?? bars[0];
+    if (bar) this.loopBar(bar);
+  }
+
+  // --- exports -------------------------------------------------------------
+
+  async copySheetToClipboard(): Promise<void> {
+    if (!this.sheet) return;
+    const text = renderSheetText(this.sheet, this.transpose, this.capo, this.effectiveFlats);
+    try {
+      await navigator.clipboard.writeText(text);
+      this.flash('Copied transposed sheet to clipboard.');
+    } catch {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      document.execCommand('copy');
+      area.remove();
+      this.flash('Copied sheet to clipboard.');
+    }
+  }
+
+  downloadSheet(format: 'txt' | 'cho' | 'json'): void {
+    if (!this.sheet) return;
+    const base = [this.displayTitle, this.displayArtist]
+      .filter(Boolean)
+      .join(' - ')
+      .replace(/[<>:"/\\|?*]+/g, '_') || 'vidichord-sheet';
+
+    let content = '';
+    let mime = 'text/plain;charset=utf-8';
+    if (format === 'txt') {
+      content = renderSheetText(this.sheet, this.transpose, this.capo, this.effectiveFlats);
+    } else if (format === 'cho') {
+      content = renderChordPro(this.sheet, this.transpose, this.capo, this.effectiveFlats);
+    } else {
+      mime = 'application/json;charset=utf-8';
+      content = JSON.stringify({
+        title: this.sheet.title,
+        artist: this.sheet.artist,
+        key: this.displayedKey,
+        bpm: this.sheet.bpm,
+        capo: this.capo,
+        text: renderSheetText(this.sheet, this.transpose, this.capo, this.effectiveFlats),
+        chordpro: renderChordPro(this.sheet, this.transpose, this.capo, this.effectiveFlats),
+      }, null, 2);
+    }
+
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${base}.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  printSheet(): void {
+    if (!this.sheet) return;
+    this.view = 'sheet';
+    this.sheetMode = 'view';
+    setTimeout(() => window.print(), 50);
+  }
+
+  // --- run on screen -------------------------------------------------------
 
   private beginRun(
     kind: RunKind,
@@ -451,17 +830,46 @@ export class AppComponent implements OnInit, OnDestroy {
 
   // --- starting and following a run ---------------------------------------
 
+  openAddModal(): void {
+    this.showAddModal = true;
+  }
+
+  onFileInputChange(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0] ?? null;
+    if (file) {
+      this.selectedFile = file;
+    }
+  }
+
+  onFileDragOver(event: DragEvent): void {
+    event.preventDefault();
+    this.isDraggingFile = true;
+  }
+
+  onFileDrop(event: DragEvent): void {
+    event.preventDefault();
+    this.isDraggingFile = false;
+    const file = event.dataTransfer?.files?.[0] ?? null;
+    if (file) {
+      this.selectedFile = file;
+      if (!this.showAddModal) {
+        void this.startFromFile(file);
+      }
+    }
+  }
+
   async startFromYoutube(): Promise<void> {
     const url = this.youtubeUrl.trim();
     if (!url || this.isRunning || this.starting) return;
+    if (!this.confirmDiscardChanges()) return;
 
+    this.showAddModal = false;
     this.error = '';
     this.success = '';
     this.resetSong();
     this.persistTuning();
 
-    // The whole road shows from the click: reading the video's details is
-    // step one, and the stages the job will run are laid out behind it.
     this.starting = true;
     const token = this.beginRun('add', 'Adding your song', {
       lookup: startStep(blankStep('lookup'), 'Asking YouTube about this video…'),
@@ -494,7 +902,65 @@ export class AppComponent implements OnInit, OnDestroy {
       this.watch(created.job);
     } catch (err) {
       if (token !== this.runToken || !this.run || !this.run.lookup) return;
-      // Shown in full on the step itself, so not in the alert as well.
+      const lookup = settleStep(this.run.lookup, 'failed', '', this.describe(err));
+      this.run = { ...this.run, lookup, steps: [lookup, ...this.run.steps.slice(1)], outcome: 'failed' };
+    } finally {
+      this.starting = false;
+    }
+  }
+
+  async startFromFile(fileArg?: File | null): Promise<void> {
+    const file = fileArg ?? this.selectedFile;
+    if (!file || this.isRunning || this.starting) return;
+    if (file.size === 0) {
+      this.error = 'The selected file is empty.';
+      return;
+    }
+    if (!this.confirmDiscardChanges()) return;
+
+    this.lastUploadFile = file;
+    this.showAddModal = false;
+    this.error = '';
+    this.success = '';
+    this.resetSong();
+    this.persistTuning();
+
+    this.starting = true;
+    const token = this.beginRun('upload', 'Importing audio file', {
+      lookup: startStep(blankStep('lookup'), `Preparing “${file.name}”…`),
+      plan: ADD_SONG_STAGES,
+    });
+    try {
+      const created = await this.api.uploadSong(file, {
+        language: this.selectedLanguage === 'auto' ? null : this.selectedLanguage,
+        fusion: this.fusion,
+        cleanup: this.cleanup,
+        review: true,
+      });
+      if (token !== this.runToken || !this.run || !this.run.lookup) return;
+      this.songId = created.song_id;
+      this.knownTitle = created.title || '';
+      this.knownArtist = created.artist || '';
+      const found = created.title ? `Loaded “${created.title}”` : 'Audio ready';
+      const lookup = settleStep(
+        this.run.lookup,
+        'done',
+        created.duration ? `${found}, ${formatClock(created.duration * 1000)} long` : found
+      );
+      this.run = {
+        ...this.run,
+        lookup,
+        songTitle: this.knownTitle,
+        songArtist: this.knownArtist,
+        steps: [lookup, ...this.run.steps.slice(1)],
+      };
+      this.audioLoadedFor = this.songId;
+      this.audioService.loadTrack(this.api.audioUrl(this.songId), true);
+      void this.loadPeaks(this.songId);
+      this.selectedFile = null;
+      this.watch(created.job);
+    } catch (err) {
+      if (token !== this.runToken || !this.run || !this.run.lookup) return;
       const lookup = settleStep(this.run.lookup, 'failed', '', this.describe(err));
       this.run = { ...this.run, lookup, steps: [lookup, ...this.run.steps.slice(1)], outcome: 'failed' };
     } finally {
@@ -513,12 +979,10 @@ export class AppComponent implements OnInit, OnDestroy {
         if (update.song_id && update.song_id !== this.songId) return;
         this.job = update;
         this.showJob(update);
-        // Load the audio as soon as stage 1 has produced it - forcibly, since
-        // the player may have been pointed at it before it existed and got a
-        // 404 it would otherwise never retry.
         if (update.stage >= 2 && this.audioLoadedFor !== this.songId) {
           this.audioLoadedFor = this.songId;
           this.audioService.loadTrack(this.api.audioUrl(this.songId), true);
+          void this.loadPeaks(this.songId);
         }
       },
       (final) => void this.onJobFinished(final)
@@ -526,18 +990,12 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   private async onJobFinished(job: Job): Promise<void> {
-    // A run for a song no longer open - deleted, say - has nothing to show.
     if (job.song_id && job.song_id !== this.songId) return;
     if (!this.run) this.beginRun('resume', 'Working on this song');
     this.showJob(job);
     const run = this.run!;
 
     if (job.state === 'failed') {
-      // The card stays, the failed step showing why, until Try again or
-      // Close. Whatever was pasted is kept: the run failing is exactly when
-      // the user needs another go at it, and retyping the lyrics is the one
-      // part of that they cannot get back. The reload below is what drops
-      // it, and that only happens once the run has worked.
       this.run = { ...run, outcome: 'failed' };
       return;
     }
@@ -554,37 +1012,32 @@ export class AppComponent implements OnInit, OnDestroy {
       return;
     }
 
-    // A moment on the finished card - which also covers loading the song -
-    // then on to the review by itself.
     this.run = { ...run, outcome: 'done' };
     await Promise.all([this.loadSong(this.songId, { keepRun: true }), delay(RUN_DONE_BEAT_MS)]);
-    // Another song opened, or another run started, meanwhile.
     if (token !== this.runToken) return;
     this.endRun();
-    // The run deliberately stopped before the sheet, so show the editor even
-    // when an earlier sheet is still on disk from a previous sync.
     this.view = 'review';
     this.flash('Lyrics and chords are ready to review.');
     await this.refreshLibrary();
   }
 
-  /** Try a failed run again, the way it was first asked for. */
   retryRun(): void {
     const run = this.run;
     const failed = run ? run.steps.find((step) => step.state === 'failed') : undefined;
     if (!run || !failed) return;
-    // The URL is still in the box.
     if (failed.key === 'lookup') {
-      void this.startFromYoutube();
+      if (run.kind === 'upload' && this.lastUploadFile) {
+        void this.startFromFile(this.lastUploadFile);
+      } else {
+        void this.startFromYoutube();
+      }
       return;
     }
-    // The pasted text is kept until a run succeeds.
     if (run.kind === 'choice' && run.choice) {
       void this.submitChoice(run.choice);
       return;
     }
-    // From the stage that failed, reusing everything before it.
-    void this.rerun(Number(failed.key.slice('stage-'.length)));
+    void this.rerun(Number(failed.key.slice('stage-'.length)), { skipConfirm: true });
   }
 
   dismissRun(): void {
@@ -592,13 +1045,8 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async submitChoice(choice: 'ai' | 'manual' | 'instrumental'): Promise<void> {
-    // Not while another run is going: its own stage 2 would be the one that
-    // ran, and this answer would be silently lost.
     if (!this.songId || this.choiceSubmitting || this.isRunning) return;
     if (choice === 'manual' && !this.manualLyrics.trim()) return;
-    // Nothing about the run that follows is idempotent - it rewrites the
-    // lyrics and re-fuses every chord - and the server starts one per request
-    // without checking whether another is already going.
     this.choiceSubmitting = true;
     try {
       const job = await this.api.submitLyricsChoice(this.songId, choice, {
@@ -608,10 +1056,8 @@ export class AppComponent implements OnInit, OnDestroy {
         cleanup: this.cleanup,
         review: true,
       });
-      // Closed only once the run is accepted. Closing first loses the pasted
-      // text on a rejection, which is the moment it is least replaceable - and
-      // the text is kept until the run succeeds, so a failure can be retried.
       this.showChoiceModal = false;
+      this.dirty = false;
       this.beginRun('choice', CHOICE_HEADINGS[choice], { lyricsMode: choice, choice });
       this.watch(job);
     } catch (err) {
@@ -621,9 +1067,9 @@ export class AppComponent implements OnInit, OnDestroy {
     }
   }
 
-  /** Re-run a stage and everything after it. */
-  async rerun(stage: number): Promise<void> {
+  async rerun(stage: number, options: { skipConfirm?: boolean } = {}): Promise<void> {
     if (!this.songId || this.isRunning || this.syncing) return;
+    if (!options.skipConfirm && !this.confirmDiscardChanges()) return;
     this.persistTuning();
     try {
       const job = await this.api.rerunStage(this.songId, stage, {
@@ -632,9 +1078,8 @@ export class AppComponent implements OnInit, OnDestroy {
         language: this.selectedLanguage === 'auto' ? null : this.selectedLanguage,
         review: true,
       });
-      // The lyrics panel, if open, would hide the run's card; the run asks
-      // again itself if it pauses for lyrics, and the pasted text is kept.
       this.showChoiceModal = false;
+      this.dirty = false;
       this.beginRun(stage === 5 ? 'stems' : 'rerun', RERUN_HEADINGS[stage] ?? 'Working on this song');
       this.watch(job);
     } catch (err) {
@@ -642,25 +1087,40 @@ export class AppComponent implements OnInit, OnDestroy {
     }
   }
 
-  // --- loading -------------------------------------------------------------
+  // --- loading & closing ---------------------------------------------------
+
+  goHome(): void {
+    if (this.songId && !this.confirmDiscardChanges()) return;
+    this.resetSong();
+    this.showLibrary = false;
+  }
 
   private resetSong(): void {
-    // Stop following the old song's run: it carries on on the server - a
-    // delete does not cancel it - and its events would otherwise keep
-    // re-disabling Add and end in a card for a song that is gone.
+    this.songLoadToken += 1;
     this.stopWatching?.();
     this.stopWatching = null;
+    this.peaksAbort?.abort();
+    this.peaksAbort = null;
+    this.audioService.unload();
     this.audioLoadedFor = '';
     this.songId = '';
     this.lyrics = null;
     this.chords = null;
     this.sheet = null;
     this.stems = null;
+    this.peaks = [];
     this.showMixer = false;
     this.lyricsText = '';
     this.job = null;
     this.view = 'review';
+    this.sheetMode = 'view';
+    this.sheetUnsaved = false;
     this.dirty = false;
+    this.transpose = 0;
+    this.capo = 0;
+    this.preferFlats = null;
+    this.loopPointA = null;
+    this.stageFullscreen = false;
     this.endRun();
     this.syncRun = null;
     this.knownTitle = '';
@@ -668,13 +1128,6 @@ export class AppComponent implements OnInit, OnDestroy {
     this.forgetChoice();
   }
 
-  /**
-   * Drop everything the lyrics panel was holding.
-   *
-   * Pasted words belong to the song they were pasted for. Left behind, they
-   * are offered to the next song opened - already typed, already valid - and
-   * one click sends one song's lyrics to be aligned against another's audio.
-   */
   private forgetChoice(): void {
     this.showChoiceModal = false;
     this.choiceReason = '';
@@ -682,41 +1135,40 @@ export class AppComponent implements OnInit, OnDestroy {
     this.manualLyrics = '';
   }
 
-  /**
-   * Open a song. `keepRun` leaves the finished run's card on screen while the
-   * song loads behind it, so the review appears whole rather than filling in.
-   */
   async loadSong(songId: string, options: { keepRun?: boolean } = {}): Promise<void> {
-    // The song already open, still being worked on - picked from the library
-    // to get back to it. Its run is on screen already, with what only it
-    // knows: which lyrics answer started it, and the pasted text Try again
-    // would need. Starting over would drop both.
-    if (songId === this.songId && this.isRunning && !options.keepRun) {
+    if (!options.keepRun && songId !== this.songId && !this.confirmDiscardChanges()) return;
+    if (songId === this.songId && this.isRunning) {
       this.showLibrary = false;
       return;
     }
+
+    const token = ++this.songLoadToken;
     if (!options.keepRun) this.endRun();
     this.syncRun = null;
     this.busy = true;
     this.error = '';
-    // Another song's run must not be left on screen: `job` drives isRunning,
-    // and a stale one hides the workspace behind a progress bar for work that
-    // has nothing to do with the song being opened. The run itself carries on
-    // in the background either way - only this view of it is dropped, and it
-    // is picked up again below if it belongs to the song being opened.
     this.stopWatching?.();
     this.stopWatching = null;
     this.job = null;
+    this.sheetMode = 'view';
+    this.sheetUnsaved = false;
+    this.transpose = 0;
+    this.capo = 0;
+    this.preferFlats = null;
+    this.loopPointA = null;
+    this.stageFullscreen = false;
     this.forgetChoice();
+
     try {
       this.songId = songId;
-      // Artifacts appear as their stages complete, so a missing one is normal.
       const [detail, lyrics, chords, sheet] = await Promise.all([
         this.api.getSong(songId).catch(() => null),
         this.api.getLyrics(songId).catch(() => null),
         this.api.getChords(songId).catch(() => null),
         this.api.getSheet(songId).catch(() => null),
       ]);
+      if (token !== this.songLoadToken) return;
+
       this.lyrics = lyrics;
       this.chords = chords;
       this.sheet = sheet;
@@ -724,43 +1176,31 @@ export class AppComponent implements OnInit, OnDestroy {
       this.knownArtist = detail ? detail.artist : '';
       this.lyricsText = lyrics ? this.renderLyricsText(lyrics) : '';
       this.dirty = false;
-      // A song that has already been synced opens on its sheet; one that has
-      // not opens where the work is left to do. A sheet older than the lyrics
-      // or chords it was built from is neither: re-running an earlier stage
-      // leaves it on disk untouched and still marked done, so opening onto it
-      // would show words the song no longer has. Those go back to review,
-      // where the sync that would fix them is.
+
       const stale = this.sheetIsBehind(detail);
       this.view = sheet && !stale ? 'sheet' : 'review';
       this.dirty = stale && !!sheet;
-      // Only once there is audio to load: a song still downloading would get
-      // a 404 here, and the run's progress loads it when stage 1 is done.
+
       if (!detail || detail.stages?.['audio'] === 'done') {
         this.audioService.loadTrack(this.api.audioUrl(songId), this.audioLoadedFor !== songId);
         this.audioLoadedFor = songId;
+        void this.loadPeaks(songId, token);
+      } else {
+        this.peaks = [];
       }
-      // The mixer replaces the mix once its four parts are decoded; until
-      // then, and on a song without stems, the element carries on playing.
-      void this.loadStems(songId);
-      this.showLibrary = false;
-      // Back to automatic, because the dropdown is about to describe a
-      // different song. Carried over, it is sent as an override, and asking
-      // for a language the transcript was not made in throws that transcript
-      // away and spends minutes making another one.
-      this.selectedLanguage = 'auto';
 
-      // This song may still be being worked on. Following that run again is
-      // what keeps the buttons that would start a second one disabled, and it
-      // is the only way back to its progress and its result.
+      void this.loadStems(songId, token);
+      this.showLibrary = false;
+      if (!options.keepRun) {
+        this.selectedLanguage = 'auto';
+      }
+
       if (detail?.job && (detail.job.state === 'queued' || detail.job.state === 'running')) {
         this.beginRun('resume', 'Still working on this song');
         this.watch(detail.job);
         return;
       }
 
-      // A run that stopped to ask for lyrics asks again here. The question
-      // outlives the job that raised it - jobs are in memory and forgotten on
-      // restart - so it is read back off the manifest instead.
       if (detail?.stages?.['lyrics'] === 'needs_input') {
         this.lyricsNeedsInput = true;
         this.choiceReason =
@@ -768,20 +1208,30 @@ export class AppComponent implements OnInit, OnDestroy {
         this.showChoiceModal = true;
       }
     } catch (err) {
-      this.error = this.describe(err);
+      if (token === this.songLoadToken) {
+        this.error = this.describe(err);
+      }
     } finally {
-      this.busy = false;
+      if (token === this.songLoadToken) {
+        this.busy = false;
+      }
     }
   }
 
-  /**
-   * True when the sheet on disk was built before the lyrics or chords it is
-   * made of.
-   *
-   * Stages 2 and 3 can be re-run without stage 4 - that is what the review
-   * step is - and nothing marks the sheet stale when they are. It keeps its
-   * "done" state and its old words until the next sync.
-   */
+  private async loadPeaks(songId: string, token = this.songLoadToken): Promise<void> {
+    this.peaksAbort?.abort();
+    const controller = new AbortController();
+    this.peaksAbort = controller;
+    try {
+      const data = await this.api.getPeaks(songId, 160, controller.signal);
+      if (token === this.songLoadToken && songId === this.songId) {
+        this.peaks = data.peaks;
+      }
+    } catch {
+      // Fall back quietly to uniform baseline bars while offline or before audio exists.
+    }
+  }
+
   private sheetIsBehind(detail: SongDetail | null): boolean {
     const stages = detail?.manifest?.stages;
     const builtAt = stages?.['sheet']?.updated_at;
@@ -793,30 +1243,14 @@ export class AppComponent implements OnInit, OnDestroy {
     });
   }
 
-  /**
-   * Open the paste box on purpose, rather than because the run stopped.
-   *
-   * Lyrics that were found but belong to another recording are no better than
-   * lyrics that were never found, and until now the only way to replace them
-   * was to re-run the lookup and hope it chose differently.
-   */
   openLyricsPaste(): void {
     if (!this.songId || this.isRunning || this.syncing) return;
-    // A run already waiting to be told what the lyrics are has nothing to
-    // lose, so it just reopens its own question. Only a song that has been
-    // through stage 2 successfully has work that pasting would rebuild.
-    if (!this.lyricsNeedsInput && (this.lyrics || this.chords)) {
-      const edits = this.dirty ? 'Unsaved edits, and corrections' : 'Corrections';
-      const warning =
-        'Replacing the lyrics rebuilds this song from stage 2.\n\n' +
-        `${edits} you have made to the lyrics and to the chords will be ` +
-        'replaced, and the sheet will need syncing again.\n\nContinue?';
-      if (!window.confirm(warning)) return;
+    if (!this.lyricsNeedsInput && this.lyricsText.trim()) {
+      this.manualLyrics = this.lyricsText;
     }
     this.showChoiceModal = true;
   }
 
-  /** Close the paste box without changing anything. */
   dismissChoice(): void {
     this.showChoiceModal = false;
   }
@@ -843,7 +1277,6 @@ export class AppComponent implements OnInit, OnDestroy {
 
   // --- lyrics editing ------------------------------------------------------
 
-  /** Render the lyrics document as tagged plain text for the editor. */
   private renderLyricsText(document: LyricsDoc): string {
     const headings = new Map(document.sections.map((s) => [s.line_start, s.name]));
     const out: string[] = [];
@@ -858,20 +1291,8 @@ export class AppComponent implements OnInit, OnDestroy {
     return out.join('\n');
   }
 
-  /**
-   * Write both corrected artifacts, then lay the sheet out from them.
-   *
-   * This is the end of the review step. Lyrics and chords are saved with the
-   * rebuild suppressed so the sheet is generated once, from both, rather than
-   * twice - once off corrected lyrics and stale chords, then again.
-   */
   async sync(): Promise<void> {
     if (!this.songId || this.syncing || !this.lyrics || !this.chords) return;
-    // Words typed into a song that has no timed lines yet - an instrumental
-    // the user is correcting - have no original timings to inherit, and
-    // parsing them here would stack every line into the opening seconds.
-    // Stage 2 is the only thing that can align them to the audio, so the
-    // typed text goes through the same door as pasted lyrics.
     if (!this.lyrics.lines.length && this.lyricsText.trim()) {
       const warning =
         'This song has no timed lyrics yet, so the words you typed will be ' +
@@ -884,10 +1305,6 @@ export class AppComponent implements OnInit, OnDestroy {
     }
     this.syncing = true;
     this.error = '';
-    // Three steps, each ticked off only when its own request returns, so the
-    // dialog says truthfully where it is. It also keeps the review from being
-    // typed into while the corrections are saved: a word typed then used to
-    // miss the sheet and still be marked clean.
     const started = Date.now();
     let steps = syncSteps();
     const show = (outcome: RunOutcome = 'running') => (this.syncRun = { steps, outcome });
@@ -927,13 +1344,12 @@ export class AppComponent implements OnInit, OnDestroy {
 
       show('done');
       await delay(Math.max(SYNC_DONE_BEAT_MS, SYNC_MIN_MS - (Date.now() - started)));
-      if (!this.syncRun) return; // closed, or another song opened, meanwhile
+      if (!this.syncRun) return;
       this.syncRun = null;
       this.view = 'sheet';
       this.flash('Song sheet generated.');
       await this.refreshLibrary();
     } catch (err) {
-      // Shown on the step that failed, so not in the alert as well.
       steps = steps.map((step) =>
         step.key === current ? settleStep(step, 'failed', '', this.describe(err)) : step
       );
@@ -943,13 +1359,12 @@ export class AppComponent implements OnInit, OnDestroy {
     }
   }
 
-  /** Close a failed Sync; the review and every edit in it are untouched. */
   closeSync(): void {
     this.syncRun = null;
   }
 
-  /** Go back to the editor without touching what is already on disk. */
   backToReview(): void {
+    this.stageFullscreen = false;
     this.view = 'review';
   }
 
@@ -970,7 +1385,6 @@ export class AppComponent implements OnInit, OnDestroy {
       }
 
       const index = lines.length;
-      // Reuse the original line's timings where the position still exists.
       const original = base.lines[index];
       lines.push({
         index,
@@ -978,7 +1392,6 @@ export class AppComponent implements OnInit, OnDestroy {
         time: original?.time ?? (lines[index - 1]?.end ?? 0),
         end: original?.end ?? (lines[index - 1]?.end ?? 0) + 3,
         text: trimmed,
-        // Word timings belong to the old text; drop them when it changed.
         words: original && original.text === trimmed ? original.words : [],
       });
 
@@ -1002,12 +1415,6 @@ export class AppComponent implements OnInit, OnDestroy {
 
   // --- chord editing -------------------------------------------------------
 
-  /**
-   * Hold a chord edit in memory.
-   *
-   * Corrections are not written as they are typed: the point of the review
-   * step is to fix everything first and generate the sheet once, on sync.
-   */
   onChordsChanged(document: ChordsDoc): void {
     this.chords = document;
     this.dirty = true;
@@ -1026,7 +1433,6 @@ export class AppComponent implements OnInit, OnDestroy {
     this.sheetSaves = this.sheetSaves.then(async () => {
       try {
         await this.api.putSheet(songId, sheet);
-        // Only the latest edit's save says the disk has caught up.
         if (this.sheet === sheet) this.sheetUnsaved = false;
       } catch (err) {
         this.error = this.describe(err);
@@ -1040,9 +1446,6 @@ export class AppComponent implements OnInit, OnDestroy {
     this.isExporting = true;
     this.error = '';
     try {
-      // The export is made from the sheet on disk: let the last edit land
-      // first, and if an edit could not be saved, save it now - or say so,
-      // rather than export the sheet as it was before it.
       await this.sheetSaves;
       if (this.sheetUnsaved && this.sheet) {
         try {
@@ -1054,8 +1457,6 @@ export class AppComponent implements OnInit, OnDestroy {
         }
       }
       const result = await this.api.exportToSongbook(this.songId);
-      // Where it went, in full and for long enough to read: songbook's
-      // "Import JSON" needs the file picked from that folder.
       this.flash(
         result.folder ? `Exported "${result.filename}" to ${result.folder}` : `Exported to ${result.path}`,
         10000
@@ -1069,7 +1470,6 @@ export class AppComponent implements OnInit, OnDestroy {
 
   // --- settings ------------------------------------------------------------
 
-  /** Open Settings with the settings as they are now on the server. */
   async openSettings(): Promise<void> {
     this.settingsMessage = '';
     this.showSettingsModal = true;
@@ -1082,8 +1482,6 @@ export class AppComponent implements OnInit, OnDestroy {
   }
 
   async saveSettings(): Promise<void> {
-    // A form that never loaded holds blanks, and saving blanks would reset
-    // the library folder among everything else.
     if (!this.configLoaded) {
       this.settingsMessage = 'The current settings could not be read, so nothing was saved.';
       return;
@@ -1093,9 +1491,9 @@ export class AppComponent implements OnInit, OnDestroy {
     try {
       this.config = await this.api.saveConfig(this.config);
       this.settingsMessage = 'Saved.';
-      // An error the new settings were saved to fix is no longer the news.
       this.error = '';
-      setTimeout(() => {
+      clearTimeout(this.settingsCloseTimer);
+      this.settingsCloseTimer = setTimeout(() => {
         this.showSettingsModal = false;
         this.settingsMessage = '';
       }, 1200);
@@ -1112,18 +1510,13 @@ export class AppComponent implements OnInit, OnDestroy {
 
   // --- stems ---------------------------------------------------------------
 
-  /**
-   * Load a song's stems into the player, when it has usable ones.
-   *
-   * A missing document means separation has not run for this song; one with
-   * `unavailable` set means it cannot, and says why - both leave the mix
-   * playing, which is what the player did before any of this existed.
-   */
-  private async loadStems(songId: string): Promise<void> {
-    this.stems = await this.api.getStems(songId).catch(() => null);
-    if (!this.stems || this.stems.unavailable || !this.stems.stems.length) return;
+  private async loadStems(songId: string, token = this.songLoadToken): Promise<void> {
+    const stems = await this.api.getStems(songId).catch(() => null);
+    if (token !== this.songLoadToken || songId !== this.songId) return;
+    this.stems = stems;
+    if (!stems || stems.unavailable || !stems.stems.length) return;
 
-    const available = new Set(this.stems.stems.map((stem) => stem.name));
+    const available = new Set(stems.stems.map((stem) => stem.name));
     const urls: Partial<Record<StemName, string>> = {};
     for (const name of STEM_NAMES) {
       if (available.has(name)) urls[name] = this.api.stemUrl(songId, name);
@@ -1142,7 +1535,6 @@ export class AppComponent implements OnInit, OnDestroy {
     }
   }
 
-  /** Whether a run is separating this song right now. */
   get isSeparating(): boolean {
     return !!this.job && this.job.stage === 5 && !this.jobIsFinished;
   }
@@ -1156,24 +1548,20 @@ export class AppComponent implements OnInit, OnDestroy {
     );
   }
 
-  /**
-   * Separate this song, then re-time the lyrics against the isolated vocal.
-   *
-   * Cascading is the backend's own doing: stage 5 runs before stage 2 in the
-   * running order, so asking for it carries on through the transcription that
-   * reads what it produced.
-   */
   async separateStems(): Promise<void> {
     if (!this.songId || this.isSeparating || this.isRunning) return;
+    if (!this.confirmDiscardChanges()) return;
     this.error = '';
     try {
       const job = await this.api.rerunStage(this.songId, 5, {
         fusion: this.fusion,
         cleanup: this.cleanup,
+        language: this.selectedLanguage === 'auto' ? null : this.selectedLanguage,
         review: true,
       });
       this.showMixer = false;
-      this.showChoiceModal = false; // as in rerun()
+      this.showChoiceModal = false;
+      this.dirty = false;
       this.beginRun('stems', RERUN_HEADINGS[5]);
       this.watch(job);
     } catch (err) {
@@ -1203,6 +1591,7 @@ export class AppComponent implements OnInit, OnDestroy {
     const container = event.currentTarget as HTMLElement;
     if (!container) return;
     const rect = container.getBoundingClientRect();
+    if (rect.width <= 0) return;
     this.hoverLeft = event.clientX - rect.left;
     const ratio = Math.max(0, Math.min(1, this.hoverLeft / rect.width));
     this.hoverTimeText = this.formatTime(ratio * (this.audioService.duration() || 0));

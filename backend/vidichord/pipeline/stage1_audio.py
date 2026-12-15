@@ -14,14 +14,18 @@ two in step.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shutil
+import subprocess
 import sys
+import threading
 import time
+import urllib.parse
 import zipfile
 from pathlib import Path
-from typing import NoReturn
+from typing import IO, NoReturn
 
 import requests
 
@@ -44,51 +48,71 @@ _WHITESPACE = re.compile(r"\s+")
 _TOPIC_SUFFIX = " - Topic"
 
 
+_FFMPEG_LOCK = threading.Lock()
+
+ALLOWED_MEDIA_EXTENSIONS = frozenset(
+    {
+        ".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus",
+        ".wma", ".aiff", ".aif", ".mp4", ".mkv", ".webm", ".mov",
+    }
+)
+
+
 def ffmpeg_paths() -> tuple[Path, Path]:
     return FFMPEG_DIR / "ffmpeg.exe", FFMPEG_DIR / "ffprobe.exe"
 
 
+def _register_ffmpeg_on_path(directory: Path) -> None:
+    text = str(directory)
+    current = os.environ.get("PATH", "")
+    if text not in current.split(os.pathsep):
+        os.environ["PATH"] = text + os.pathsep + current if current else text
+
+
 def ensure_ffmpeg(report=None) -> Path:
     """Return the directory holding ffmpeg, downloading it if necessary."""
-    ffmpeg, ffprobe = ffmpeg_paths()
-    if ffmpeg.is_file() and ffprobe.is_file():
-        return FFMPEG_DIR
+    with _FFMPEG_LOCK:
+        ffmpeg, ffprobe = ffmpeg_paths()
+        if ffmpeg.is_file() and ffprobe.is_file():
+            _register_ffmpeg_on_path(FFMPEG_DIR)
+            return FFMPEG_DIR
 
-    # A system-wide install is just as good.
-    system_ffmpeg = shutil.which("ffmpeg")
-    system_ffprobe = shutil.which("ffprobe")
-    if system_ffmpeg and system_ffprobe:
-        return Path(system_ffmpeg).parent
-
-    if report:
-        report("Downloading FFmpeg (first run only)...", 0.0)
-
-    FFMPEG_DIR.mkdir(parents=True, exist_ok=True)
-    archive = FFMPEG_DIR / "ffmpeg.zip"
-    try:
-        with requests.get(_FFMPEG_URL, stream=True, timeout=120) as response:
-            response.raise_for_status()
-            with archive.open("wb") as handle:
-                for chunk in response.iter_content(chunk_size=1 << 16):
-                    if chunk:
-                        handle.write(chunk)
+        # A system-wide install is just as good.
+        system_ffmpeg = shutil.which("ffmpeg")
+        system_ffprobe = shutil.which("ffprobe")
+        if system_ffmpeg and system_ffprobe:
+            return Path(system_ffmpeg).parent
 
         if report:
-            report("Extracting FFmpeg...", None)
+            report("Downloading FFmpeg (first run only)...", 0.0)
 
-        with zipfile.ZipFile(archive) as bundle:
-            for entry in bundle.infolist():
-                name = os.path.basename(entry.filename)
-                if name in ("ffmpeg.exe", "ffprobe.exe"):
-                    with bundle.open(entry) as source, (FFMPEG_DIR / name).open("wb") as target:
-                        shutil.copyfileobj(source, target)
-    finally:
-        archive.unlink(missing_ok=True)
+        FFMPEG_DIR.mkdir(parents=True, exist_ok=True)
+        archive = FFMPEG_DIR / "ffmpeg.zip"
+        try:
+            with requests.get(_FFMPEG_URL, stream=True, timeout=120) as response:
+                response.raise_for_status()
+                with archive.open("wb") as handle:
+                    for chunk in response.iter_content(chunk_size=1 << 16):
+                        if chunk:
+                            handle.write(chunk)
 
-    ffmpeg, ffprobe = ffmpeg_paths()
-    if not (ffmpeg.is_file() and ffprobe.is_file()):
-        raise RuntimeError("Could not obtain ffmpeg.exe and ffprobe.exe")
-    return FFMPEG_DIR
+            if report:
+                report("Extracting FFmpeg...", None)
+
+            with zipfile.ZipFile(archive) as bundle:
+                for entry in bundle.infolist():
+                    name = os.path.basename(entry.filename)
+                    if name in ("ffmpeg.exe", "ffprobe.exe"):
+                        with bundle.open(entry) as source, (FFMPEG_DIR / name).open("wb") as target:
+                            shutil.copyfileobj(source, target)
+        finally:
+            archive.unlink(missing_ok=True)
+
+        ffmpeg, ffprobe = ffmpeg_paths()
+        if not (ffmpeg.is_file() and ffprobe.is_file()):
+            raise RuntimeError("Could not obtain ffmpeg.exe and ffprobe.exe")
+        _register_ffmpeg_on_path(FFMPEG_DIR)
+        return FFMPEG_DIR
 
 
 def sanitize(name: str) -> str:
@@ -443,7 +467,13 @@ def probe(url: str, settings: Settings | None = None) -> dict:
         # A retry is judged by its own messages, not the first attempt's.
         logger.errors.clear()
         with ytdlp_update.load().YoutubeDL(options) as ydl:
-            return ydl.extract_info(url, download=False)
+            info = ydl.extract_info(url, download=False)
+        if isinstance(info, dict) and info.get("_type") == "playlist":
+            raise ValueError(
+                "This link points to a playlist or channel rather than a single video. "
+                "Open a specific video on YouTube and copy its link instead."
+            )
+        return info
 
     return _ask_youtube(attempt, None, settings, lambda: " ".join(logger.errors))
 
@@ -513,6 +543,7 @@ class _ProgressLogger:
 
     def __init__(self, report) -> None:
         self._report = report
+        self.errors: list[str] = []
 
     def debug(self, message: str) -> None:
         # The download fills 90% of the stage and the conversion the rest, so
@@ -531,14 +562,17 @@ class _ProgressLogger:
         # never ran - the very thing _QuietLogger exists to keep off the
         # screen. The JavaScript-engine ones are the reachable case, and they
         # have a VidiChord answer, so say that instead.
-        text = str(message)
+        text = str(message).strip()
+        self.errors.append(text)
         if any(sign in text.lower() for sign in _JS_WARNING_SIGNS):
             self._report(NO_JS_ENGINE, None)
             return
         self._report(f"Warning: {text}", None)
 
     def error(self, message: str) -> None:
-        self._report(f"Error: {message}", None)
+        text = str(message).strip()
+        self.errors.append(text)
+        self._report(f"Error: {text}", None)
 
 
 def download(
@@ -546,24 +580,31 @@ def download(
 ) -> None:
     """Download the best audio stream and write it to ``destination`` as WAV."""
     ffmpeg_dir = ensure_ffmpeg(report)
-    # yt-dlp appends the container extension to outtmpl, so hand it a stem.
-    stem = destination.with_suffix("")
+    # yt-dlp appends the container extension to outtmpl and expands %(...)s templates.
+    stem = str(destination.with_suffix("")).replace("%", "%%")
+    logger = _ProgressLogger(report) if report else _QuietLogger()
 
     options = {
         "ffmpeg_location": str(ffmpeg_dir),
         "format": "bestaudio/best",
         "outtmpl": f"{stem}.%(ext)s",
         "noplaylist": True,
+        "overwrites": True,
         "quiet": True,
         "no_warnings": True,
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "wav"}],
         "postprocessor_args": {"ffmpeg": ["-acodec", "pcm_s16le", "-ar", "44100"]},
+        "logger": logger,
     }
     options.update(js_runtime_options())
     options.update(cookie_options(settings))
-    options["logger"] = _ProgressLogger(report) if report else _QuietLogger()
 
-    _ask_youtube(lambda: _fetch(url, options, report), report, settings)
+    _ask_youtube(
+        lambda: _fetch(url, options, report),
+        report,
+        settings,
+        lambda: " ".join(logger.errors),
+    )
 
     if not destination.is_file():
         raise RuntimeError(f"Expected {destination.name} to exist after download")
@@ -598,12 +639,106 @@ def _fetch(url: str, options: dict, report=None) -> None:
             raise
 
 
+def validate_youtube_url(url: str) -> str:
+    """Require a public http/https URL before passing user input to yt-dlp."""
+    cleaned = (url or "").strip()
+    if "://" not in cleaned and re.match(
+        r"^(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)(?:/|\?|$)", cleaned, re.IGNORECASE
+    ):
+        cleaned = f"https://{cleaned}"
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Please provide a valid http:// or https:// URL.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise ValueError("Please provide a public YouTube URL, not a local address.")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified or ip.is_multicast
+    ):
+        raise ValueError("Please provide a public YouTube URL, not a private or local IP.")
+    return cleaned
+
+
+def _split_filename(stem: str) -> tuple[str, str]:
+    if " - " in stem:
+        artist, _, title = stem.partition(" - ")
+        return artist.strip() or "Unknown", title.strip() or stem.strip()
+    return "Unknown", stem.strip() or "Unknown"
+
+
+def _probe_wav_duration(path: Path) -> float:
+    try:
+        import soundfile as sf
+
+        return float(sf.info(str(path)).duration)
+    except Exception:
+        return 0.0
+
+
+def _transcode_to_wav(source: Path, destination: Path, report=None) -> float:
+    """Convert any supported local audio/video file to 16-bit 44.1 kHz WAV."""
+    if report:
+        report("Converting to WAV...", 20.0)
+    ffmpeg_dir = ensure_ffmpeg(report)
+    ffmpeg_bin = ffmpeg_dir / "ffmpeg.exe"
+    exe = str(ffmpeg_bin) if ffmpeg_bin.is_file() else (shutil.which("ffmpeg") or "ffmpeg")
+    tmp_out = destination.with_name(".transcode-" + destination.name)
+    command = [
+        exe, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(source), "-vn", "-acodec", "pcm_s16le", "-ar", "44100",
+        str(tmp_out),
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode != 0 or not tmp_out.is_file():
+        tmp_out.unlink(missing_ok=True)
+        detail = (result.stderr or "").strip().splitlines()
+        raise RuntimeError(
+            f"Could not decode '{source.name}': {detail[-1] if detail else 'ffmpeg failed'}"
+        )
+    tmp_out.replace(destination)
+    return _probe_wav_duration(destination)
+
+
+def _ingest_local_audio(source: Path, destination: Path, report=None) -> float:
+    """Copy a compliant 44.1kHz PCM WAV, or transcode any other media file."""
+    suffix = source.suffix.lower()
+    if suffix not in ALLOWED_MEDIA_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported audio format '{suffix or source.name}'. "
+            "Supported formats: WAV, MP3, M4A, FLAC, OGG, AAC, OPUS, MP4, WebM."
+        )
+    if suffix == ".wav":
+        try:
+            import soundfile as sf
+
+            info = sf.info(str(source))
+            if info.samplerate == 44100 and info.subtype == "PCM_16":
+                shutil.copyfile(source, destination)
+                return float(info.duration)
+        except Exception:
+            pass
+    return _transcode_to_wav(source, destination, report)
+
+
 def prepare_from_youtube(url: str, settings: Settings, report=None) -> SongProject:
     """Create a project for a YouTube URL and fetch its audio into it.
 
     Runs before the pipeline proper, because the project folder is named after
     metadata that only the probe can supply.
     """
+    url = validate_youtube_url(url)
     if report:
         report("Reading video details...", 0.0)
     info = probe(url, settings)
@@ -624,38 +759,63 @@ def prepare_from_youtube(url: str, settings: Settings, report=None) -> SongProje
         )
     )
 
-    manifest = project.read_manifest()
-    manifest.title, manifest.artist = title, artist
-    project.write_manifest(manifest)
+    project.set_metadata(title, artist)
     return project
 
 
 def prepare_from_file(path: Path, settings: Settings, report=None) -> SongProject:
-    """Create a project from a local audio file."""
+    """Create a project from a local audio file, transcoding to WAV if needed."""
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(path)
 
-    stem = path.stem
-    if " - " in stem:
-        artist, _, title = stem.partition(" - ")
-    else:
-        artist, title = "Unknown", stem
-
+    artist, title = _split_filename(path.stem)
     project = SongProject.create(
         settings.library_dir,
-        make_song_id(sanitize(artist.strip()), sanitize(title.strip()), seed=str(path)),
+        make_song_id(sanitize(artist), sanitize(title), seed=str(path)),
     )
     if report:
         report(f"Copying {path.name}...", 0.0)
-    shutil.copyfile(path, project.audio_path)
+    duration = _ingest_local_audio(path, project.audio_path, report)
 
     project.write(
-        SourceDoc(kind="local", url=str(path), title=title.strip(), artist=artist.strip())
+        SourceDoc(kind="local", url=str(path), title=title, artist=artist, duration=duration)
     )
-    manifest = project.read_manifest()
-    manifest.title, manifest.artist = title.strip(), artist.strip()
-    project.write_manifest(manifest)
+    project.set_metadata(title, artist)
+    return project
+
+
+def prepare_from_upload(
+    filename: str, stream: IO[bytes], settings: Settings, report=None
+) -> SongProject:
+    """Create a project from an uploaded browser audio/video file."""
+    safe_name = Path(filename or "upload.wav").name
+    suffix = Path(safe_name).suffix.lower()
+    if suffix not in ALLOWED_MEDIA_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported audio format '{suffix or safe_name}'. "
+            "Supported formats: WAV, MP3, M4A, FLAC, OGG, AAC, OPUS, MP4, WebM."
+        )
+    artist, title = _split_filename(Path(safe_name).stem)
+    project = SongProject.create(
+        settings.library_dir,
+        make_song_id(sanitize(artist), sanitize(title), seed=f"upload:{safe_name}:{time.time_ns()}"),
+    )
+    staging = project.root / f"upload{suffix}"
+    try:
+        with staging.open("wb") as out:
+            shutil.copyfileobj(stream, out, length=1 << 16)
+        duration = _ingest_local_audio(staging, project.audio_path, report)
+    except Exception:
+        shutil.rmtree(project.root, ignore_errors=True)
+        raise
+    finally:
+        staging.unlink(missing_ok=True)
+
+    project.write(
+        SourceDoc(kind="local", url=safe_name, title=title, artist=artist, duration=duration)
+    )
+    project.set_metadata(title, artist)
     return project
 
 
@@ -671,8 +831,17 @@ def run(context: StageContext) -> None:
         raise RuntimeError("No audio source recorded for this song")
 
     if source.kind == "local":
-        context.report(f"Copying {Path(source.url).name}...", 0.0)
-        shutil.copyfile(source.url, project.audio_path)
+        src = Path(source.url)
+        if not src.is_file():
+            if project.audio_path.is_file():
+                context.report("Audio already present.", 100.0)
+                return
+            raise FileNotFoundError(f"Original uploaded/local file not found: {source.url}")
+        context.report(f"Copying {src.name}...", 0.0)
+        duration = _ingest_local_audio(src, project.audio_path, context.report)
+        if duration > 0 and source.duration <= 0:
+            source.duration = duration
+            project.write(source)
     else:
         # Every few weeks YouTube changes something that only a newer yt-dlp
         # can follow. Asking PyPI once a day, here where the progress is

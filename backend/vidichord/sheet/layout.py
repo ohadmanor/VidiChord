@@ -14,6 +14,7 @@ column measured from the opposite edge.
 
 from __future__ import annotations
 
+import unicodedata
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -25,6 +26,16 @@ _COLUMNS_PER_SECOND = 3.0
 
 #: How long a lyric line is assumed to last when nothing follows it.
 _DEFAULT_LINE_SECONDS = 5.0
+
+
+def _visual_len(text: str) -> int:
+    """Display column width ignoring zero-width combining marks (e.g. niqqud)."""
+    return sum(1 for ch in text if not unicodedata.combining(ch))
+
+
+def _visual_offset(text: str, raw_offset: int) -> int:
+    """Visual column of character index ``raw_offset`` in ``text``."""
+    return _visual_len(text[: max(0, raw_offset)])
 
 
 @dataclass(frozen=True)
@@ -67,15 +78,17 @@ def build_anchors(
         if not word.text:
             continue
         offset = _word_offset(text, word, cursor)
-        anchors.append(_Anchor(word.start, offset))
+        col_start = _visual_offset(text, offset)
+        anchors.append(_Anchor(word.start, col_start))
         finish = offset + len(word.text)
-        anchors.append(_Anchor(max(word.end, word.start), finish))
+        col_end = _visual_offset(text, finish)
+        anchors.append(_Anchor(max(word.end, word.start), col_end))
         cursor = finish
         last_time = max(word.end, word.start)
 
     # Reserve columns for any time left over after the final word.
     trailing = max(0.0, end - last_time)
-    anchors.append(_Anchor(end, len(text) + int(trailing * _COLUMNS_PER_SECOND)))
+    anchors.append(_Anchor(end, _visual_len(text) + int(trailing * _COLUMNS_PER_SECOND)))
 
     cleaned: list[_Anchor] = [anchors[0]]
     for anchor in anchors[1:]:
@@ -127,23 +140,29 @@ def render_chord_row(
     finish = end if end is not None and end > start else start + _DEFAULT_LINE_SECONDS
     anchors = build_anchors(text, words, start, finish)
 
-    placements = [
+    # Resolve collisions in chronological (logical) order first so RTL
+    # mirroring never reverses adjacent chords on short or dense lines.
+    raw_placements = [
         (column_for(anchors, chord.time), chord.chord)
         for chord in sorted(chords, key=lambda c: c.time)
     ]
+    resolved: list[tuple[int, str]] = []
+    cursor = 0
+    for column, chord in raw_placements:
+        target = max(column, cursor)
+        resolved.append((target, chord))
+        cursor = target + len(chord) + 1
 
     # The row may need to run past the end of the lyric text.
-    width = max([len(text)] + [column + len(chord) for column, chord in placements])
+    width = max([_visual_len(text)] + [col + len(chord) for col, chord in resolved])
 
     if rtl:
-        # Mirror columns so the row reads correctly once reversed for display.
         placements = [
-            (max(0, width - column - len(chord)), chord) for column, chord in placements
+            (max(0, width - col - len(chord)), chord) for col, chord in resolved
         ]
-    # Sort on the column alone. Python's sort is stable, so two chords landing
-    # in the same column keep the order they were played in - sorting on the
-    # whole tuple would reorder them alphabetically instead.
-    placements.sort(key=lambda placement: placement[0])
+        placements.sort(key=lambda placement: placement[0])
+    else:
+        placements = resolved
 
     row: list[str] = []
     length = 0

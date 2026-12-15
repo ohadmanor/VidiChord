@@ -186,7 +186,8 @@ def _encode(
     straight back and deleted.
     """
     channels = int(samples.shape[0])
-    interleaved = np.ascontiguousarray(samples.T, dtype=np.float32)
+    clipped = np.clip(samples, -1.0, 1.0)
+    interleaved = np.ascontiguousarray(clipped.T, dtype=np.float32)
 
     command = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-y",
@@ -204,10 +205,16 @@ def _encode(
         assert process.stdin is not None
         for start in range(0, len(interleaved), _PIPE_FRAMES):
             process.stdin.write(interleaved[start: start + _PIPE_FRAMES].tobytes())
-        process.stdin.close()
     except (BrokenPipeError, OSError):
         # ffmpeg rejected the stream; communicate() below has the reason.
         pass
+    finally:
+        if process.stdin is not None:
+            try:
+                process.stdin.close()
+            except OSError:
+                pass
+        process.stdin = None
 
     _out, error = process.communicate()
     if process.returncode == 0 and destination.is_file() and destination.stat().st_size:
@@ -290,42 +297,47 @@ def separate(
     vocals_db = -120.0
     chosen_format = ""
 
-    for stem_name in STEM_NAMES:
-        tensor = parts.get(stem_name)
-        if tensor is None:
-            continue
-
-        samples = tensor.detach().cpu().numpy()
-        if samples.ndim == 1:
-            samples = samples[np.newaxis, :]
-        duration = max(duration, samples.shape[1] / float(sample_rate))
-        if stem_name == "vocals":
-            vocals_db = _rms_db(samples)
-
-        # Whichever encoder works for the first stem is used for all of them;
-        # a mixed-format set would be a nuisance for everything downstream.
-        for codec, suffix, encoder in _ENCODERS:
-            if chosen_format and codec != chosen_format:
+    try:
+        for stem_name in STEM_NAMES:
+            tensor = parts.get(stem_name)
+            if tensor is None:
                 continue
-            destination = out_dir / f"{stem_name}{suffix}"
-            if _encode(samples, destination, sample_rate, ffmpeg, encoder):
-                chosen_format = codec
-                files[stem_name] = destination
-                break
-        else:
-            raise RuntimeError(f"Could not encode the {stem_name} stem")
 
-        if report:
-            report(f"Wrote the {stem_name} stem.", None)
+            samples = tensor.detach().cpu().numpy()
+            if samples.ndim == 1:
+                samples = samples[np.newaxis, :]
+            duration = max(duration, samples.shape[1] / float(sample_rate))
+            if stem_name == "vocals":
+                vocals_db = _rms_db(samples)
 
-    if not files:
-        raise RuntimeError(f"{name} produced no stems")
+            # Whichever encoder works for the first stem is used for all of them;
+            # a mixed-format set would be a nuisance for everything downstream.
+            for codec, suffix, encoder in _ENCODERS:
+                if chosen_format and codec != chosen_format:
+                    continue
+                destination = out_dir / f"{stem_name}{suffix}"
+                if _encode(samples, destination, sample_rate, ffmpeg, encoder):
+                    chosen_format = codec
+                    files[stem_name] = destination
+                    break
+            else:
+                raise RuntimeError(f"Could not encode the {stem_name} stem")
 
-    return Separation(
-        model=name,
-        device=device,
-        format=chosen_format,
-        duration=round(duration, 3),
-        vocals_rms_db=vocals_db,
-        files=files,
-    )
+            if report:
+                report(f"Wrote the {stem_name} stem.", None)
+
+        if not files:
+            raise RuntimeError(f"{name} produced no stems")
+
+        return Separation(
+            model=name,
+            device=device,
+            format=chosen_format,
+            duration=round(duration, 3),
+            vocals_rms_db=vocals_db,
+            files=files,
+        )
+    finally:
+        del parts, separator
+        if device.startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()

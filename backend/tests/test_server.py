@@ -128,6 +128,50 @@ class TestLibrary:
         assert client.delete(f"/api/songs/{SONG_ID}").status_code == 204
         assert not project.root.exists()
 
+    def test_delete_returns_409_while_job_is_running(self, client, app_and_library):
+        app, _library, _project = app_and_library
+        app.state.jobs._jobs["active1"] = Job(job_id="active1", song_id=SONG_ID, stages=(1,), state="running")
+        response = client.delete(f"/api/songs/{SONG_ID}")
+        assert response.status_code == 409
+
+    def test_create_song_rejects_non_youtube_url(self, client):
+        response = client.post("/api/songs", json={"url": "http://127.0.0.1:8001/secret"})
+        assert response.status_code == 400
+        assert "YouTube" in response.json()["detail"] or "http" in response.json()["detail"]
+
+    def test_upload_song_ingests_wav_and_starts_job(self, client, app_and_library, monkeypatch):
+        import io
+        import wave
+
+        app, library, _project = app_and_library
+        submitted = []
+        monkeypatch.setattr(
+            app.state.jobs,
+            "submit",
+            lambda song_id, stages, build_context: (
+                submitted.append((song_id, stages)) or Job(job_id="up1", song_id=song_id, stages=stages)
+            ),
+        )
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(44100)
+            wav.writeframes(b"\x00\x00" * 4410)
+
+        response = client.post(
+            "/api/songs/upload",
+            files={"file": ("The Band - Uploaded Track.wav", buf.getvalue(), "audio/wav")},
+            data={"language": "en", "review": "true"},
+        )
+        assert response.status_code == 201
+        body = response.json()
+        assert body["title"] == "Uploaded Track"
+        assert body["artist"] == "The Band"
+        assert body["duration"] == pytest.approx(0.1, abs=0.02)
+        assert submitted and submitted[-1][1] == (1, 5, 2, 3)
+        assert (library / body["song_id"] / "audio.wav").is_file()
+
 
 class TestArtifacts:
     @pytest.mark.parametrize("name", ["source", "lyrics", "chords", "sheet"])
@@ -200,6 +244,71 @@ class TestAudio:
             f"/api/songs/{SONG_ID}/audio", headers={"Range": "bytes=999999-"}
         )
         assert response.status_code == 206
+
+    def test_suffix_byte_range(self, client, app_and_library):
+        _app, _library, project = app_and_library
+        size = project.audio_path.stat().st_size
+        response = client.get(
+            f"/api/songs/{SONG_ID}/audio", headers={"Range": "bytes=-16"}
+        )
+        assert response.status_code == 206
+        assert len(response.content) == 16
+        assert response.headers["content-range"] == f"bytes {size - 16}-{size - 1}/{size}"
+
+    def test_reversed_byte_range_returns_416(self, client):
+        response = client.get(
+            f"/api/songs/{SONG_ID}/audio", headers={"Range": "bytes=50-10"}
+        )
+        assert response.status_code == 416
+
+    def test_empty_audio_range_returns_416(self, client, app_and_library):
+        _app, _library, project = app_and_library
+        project.audio_path.write_bytes(b"")
+        response = client.get(
+            f"/api/songs/{SONG_ID}/audio", headers={"Range": "bytes=0-10"}
+        )
+        assert response.status_code == 416
+
+    def test_ogg_stem_serves_audio_ogg_mime(self, client, app_and_library):
+        from vidichord.models import StemFile, StemsDoc
+
+        _app, _library, project = app_and_library
+        stems_dir = project.root / "stems"
+        stems_dir.mkdir(exist_ok=True)
+        (stems_dir / "vocals.ogg").write_bytes(b"OggS" + b"\x00" * 32)
+        project.write(
+            StemsDoc(separated=True, stems=[StemFile(name="vocals", filename="stems/vocals.ogg", bytes=36)])
+        )
+        response = client.get(f"/api/songs/{SONG_ID}/stems/vocals")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("audio/ogg")
+
+
+class TestPeaks:
+    def test_returns_and_caches_waveform_peaks(self, client, app_and_library):
+        import numpy as np
+        import soundfile as sf
+
+        _app, _library, project = app_and_library
+        t = np.linspace(0, 0.25, 11025, dtype=np.float32)
+        sf.write(str(project.audio_path), 0.5 * np.sin(2 * np.pi * 440 * t), 44100, subtype="PCM_16")
+
+        first = client.get(f"/api/songs/{SONG_ID}/peaks?bins=64")
+        assert first.status_code == 200
+        body = first.json()
+        assert body["bins"] == 64
+        assert len(body["peaks"]) == 64
+        assert max(body["peaks"]) == pytest.approx(1.0, abs=0.05)
+        assert (project.root / "peaks.json").is_file()
+
+        second = client.get(f"/api/songs/{SONG_ID}/peaks?bins=64")
+        assert second.status_code == 200
+        assert second.json() == body
+
+    def test_missing_audio_returns_404(self, client, app_and_library):
+        _app, _library, project = app_and_library
+        project.audio_path.unlink()
+        assert client.get(f"/api/songs/{SONG_ID}/peaks").status_code == 404
 
     @pytest.mark.parametrize(
         "song_id",
@@ -547,6 +656,24 @@ class TestReview:
         SongProject.create(library, "bare-song")
         assert client.post("/api/songs/bare-song/sync").status_code == 400
 
+    def test_saving_lyrics_with_rebuild_false_marks_sheet_behind(self, client, app_and_library):
+        _app, _library, project = app_and_library
+        manifest = project.read_manifest()
+        manifest.stage(4).mark(manifest.stage(4).state.DONE if hasattr(manifest.stage(4).state, "DONE") else "done")
+        project.write_manifest(manifest)
+
+        lyrics = client.get(f"/api/songs/{SONG_ID}/lyrics").json()
+        lyrics["lines"][0]["text"] = "edited offline"
+        assert client.put(f"/api/songs/{SONG_ID}/lyrics?rebuild=false", json=lyrics).status_code == 200
+
+        export_attempt = client.post(f"/api/songs/{SONG_ID}/export")
+        assert export_attempt.status_code == 409
+        assert "Sync" in export_attempt.json()["detail"]
+
+        sheet = client.get(f"/api/songs/{SONG_ID}/sheet").json()
+        assert client.put(f"/api/songs/{SONG_ID}/sheet", json=sheet).status_code == 200
+        assert client.post(f"/api/songs/{SONG_ID}/export").status_code == 200
+
 
 class TestSettingsPaths:
     """What is typed into Settings, made into the folder it means."""
@@ -808,3 +935,11 @@ class TestSettingsCheckTheFolder:
 
         assert response.status_code == 200
         assert folder.is_dir()
+
+    def test_omitting_library_and_sheets_preserves_existing_values(self, client, app_and_library):
+        _app, library, _project = app_and_library
+        response = client.put("/api/config", json={"stems_enabled": False})
+        assert response.status_code == 200
+        saved = response.json()
+        assert saved["library_dir"] == str(library)
+        assert saved["stems_enabled"] is False

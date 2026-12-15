@@ -1,511 +1,973 @@
-<div class="app-container">
+<div class="app-container" [class.stage-fullscreen]="stageFullscreen">
   <!-- ======================= Header ======================= -->
   <header class="app-header">
-    <div class="logo">
-      <img src="VidiChord.png" alt="" class="logo-img" />
+    <div class="logo" (click)="goHome()" title="VidiChord home">
+      <img src="VidiChord.png" alt="VidiChord" class="logo-img" />
       <div class="logo-text">
         <h1>VidiChord</h1>
-        <p>Chord &amp; Lyrics Alignment Studio</p>
+        <p>Chord &amp; Lyrics Studio</p>
       </div>
     </div>
 
     <div class="header-right">
-      <!-- Source input, shown until a song is loaded -->
-      <div class="source-input" *ngIf="!songId">
-        <input
-          type="text"
-          [(ngModel)]="youtubeUrl"
-          placeholder="Paste a YouTube URL..."
-          (keydown.enter)="startFromYoutube()"
-        />
-        <select [(ngModel)]="selectedLanguage" title="Language of the lyrics">
-          <option value="auto">Auto</option>
-          <option value="en">English</option>
-          <option value="he">Hebrew</option>
-        </select>
-        <button class="btn btn-primary" (click)="startFromYoutube()" [disabled]="!youtubeUrl.trim() || isRunning || starting">
-          Extract &amp; Align
-        </button>
-      </div>
-
       <!-- Player, shown once a song is loaded -->
-      <div class="player" *ngIf="songId">
-        <button class="nudge" (click)="audioService.seekRelative(-0.1)" title="Back 0.1s">-0.1</button>
-        <button class="play-pause" (click)="togglePlayPause()">
-          <svg *ngIf="audioService.isPlaying()" lucidePause></svg>
-          <svg *ngIf="!audioService.isPlaying()" lucidePlay></svg>
-        </button>
-        <button class="nudge" (click)="audioService.seekRelative(0.1)" title="Forward 0.1s">+0.1</button>
-
-        <div class="player-middle">
-          <div class="time-display">
-            {{ formatTime(audioService.currentTime()) }} / {{ formatTime(audioService.duration()) }}
-          </div>
-          <div
-            class="scrub-area"
-            (mousemove)="handlePlayBarMouseMove($event)"
-            (mouseenter)="showHoverTooltip = true"
-            (mouseleave)="showHoverTooltip = false"
+      @if (songId) {
+        <div class="player">
+          <button type="button" class="nudge" (click)="audioService.seekRelative(-0.1)" title="Back 0.1s">-0.1</button>
+          <button
+            type="button"
+            class="play-pause"
+            (click)="togglePlayPause()"
+            [attr.aria-label]="audioService.isPlaying() ? 'Pause' : 'Play'"
+            title="Play / Pause (Space)"
           >
-            <app-waveform
-              [duration]="audioService.duration()"
-              [currentTime]="audioService.currentTime()"
-            ></app-waveform>
-            <input
-              type="range"
-              class="progress-scrubber"
-              min="0"
-              [max]="audioService.duration() || 100"
-              step="0.1"
-              [value]="audioService.currentTime()"
-              (input)="handleSeek(+$any($event.target).value)"
-            />
-            <div class="hover-tip" *ngIf="showHoverTooltip && audioService.duration() > 0" [style.left.px]="hoverLeft">
-              {{ hoverTimeText }}
+            @if (audioService.isPlaying()) {
+              <svg lucidePause></svg>
+            } @else {
+              <svg lucidePlay></svg>
+            }
+          </button>
+          <button type="button" class="nudge" (click)="audioService.seekRelative(0.1)" title="Forward 0.1s">+0.1</button>
+
+          <div class="player-middle">
+            <div class="time-bar-top">
+              <span class="time-display">
+                {{ formatTime(audioService.currentTime()) }} / {{ formatTime(audioService.duration()) }}
+              </span>
+              @if (nowAndNextChords.now || nowAndNextChords.next) {
+                <span class="now-next-pill">
+                  <span class="nn-now">{{ nowAndNextChords.now || '–' }}</span>
+                  @if (nowAndNextChords.next) {
+                    <span class="nn-arrow">&rarr;</span>
+                    <span class="nn-next">{{ nowAndNextChords.next }}</span>
+                  }
+                </span>
+              }
+            </div>
+            <div
+              class="scrub-area"
+              (mousemove)="handlePlayBarMouseMove($event)"
+              (mouseenter)="showHoverTooltip = true"
+              (mouseleave)="showHoverTooltip = false"
+            >
+              <app-waveform
+                [duration]="audioService.duration()"
+                [currentTime]="audioService.currentTime()"
+                [peaks]="peaks"
+                [loopStart]="audioService.loopRange()?.start ?? null"
+                [loopEnd]="audioService.loopRange()?.end ?? null"
+                (onSeek)="handleSeek($event)"
+              ></app-waveform>
+              @if (showHoverTooltip && audioService.duration() > 0) {
+                <div class="hover-tip" [style.left.px]="hoverLeft">{{ hoverTimeText }}</div>
+              }
             </div>
           </div>
-        </div>
 
-        <div class="volume">
-          <svg lucideVolume2></svg>
-          <input
-            type="range"
-            min="0"
-            max="1"
-            step="0.05"
-            [value]="audioService.volume()"
-            (input)="audioService.setVolume(+$any($event.target).value)"
-          />
-        </div>
+          <div class="practice-mini">
+            <select
+              name="playbackSpeed"
+              class="speed-select"
+              [ngModel]="audioService.playbackRate()"
+              (ngModelChange)="audioService.setPlaybackRate(+$event)"
+              title="Playback speed"
+              aria-label="Playback speed"
+            >
+              @for (spd of speedOptions; track spd) {
+                <option [ngValue]="spd">{{ spd }}&times;</option>
+              }
+            </select>
+            <button
+              type="button"
+              class="loop-btn"
+              (click)="markLoopA()"
+              title="Mark loop start A ([)"
+            >
+              A
+            </button>
+            <button
+              type="button"
+              class="loop-btn"
+              [class.active]="!!audioService.loopRange()"
+              (click)="markLoopB()"
+              title="Mark loop end B (])"
+            >
+              B
+            </button>
+            @if (audioService.loopRange(); as lp) {
+              <button
+                type="button"
+                class="loop-chip"
+                (click)="audioService.clearLoop(); loopPointA = null"
+                [title]="lp.label + ' active — click to clear'"
+              >
+                <svg lucideRepeat></svg>
+                <span>{{ lp.label }}</span>
+                <svg lucideX></svg>
+              </button>
+            }
+          </div>
 
-        <div class="mixer-anchor">
-          <button
-            class="icon-btn"
-            [class.active]="audioService.mixing()"
-            (click)="showMixer = !showMixer"
-            title="Stem mixer: vocals, drums, bass and the rest"
-          >
-            <svg lucideSliders></svg>
-          </button>
-          <div class="mixer-popover" *ngIf="showMixer">
-            <app-stem-mixer
-              [unavailable]="stems?.unavailable || ''"
-              [separating]="isSeparating"
-              (separate)="separateStems()"
-            ></app-stem-mixer>
+          <div class="volume">
+            <svg lucideVolume2></svg>
+            <input
+              type="range"
+              name="masterVolume"
+              min="0"
+              max="1"
+              step="0.05"
+              [value]="audioService.volume()"
+              (input)="audioService.setVolume(+$any($event.target).value)"
+              aria-label="Master volume"
+            />
+          </div>
+
+          <div class="mixer-anchor">
+            <button
+              type="button"
+              class="icon-btn"
+              [class.active]="audioService.mixing() || showMixer"
+              [attr.aria-expanded]="showMixer"
+              (click)="showMixer = !showMixer"
+              title="Stem mixer: vocals, drums, bass and the rest"
+            >
+              <svg lucideSliders></svg>
+            </button>
+            @if (showMixer) {
+              <div class="mixer-popover">
+                <app-stem-mixer
+                  [unavailable]="stems?.unavailable || ''"
+                  [separating]="isSeparating"
+                  (separate)="separateStems()"
+                ></app-stem-mixer>
+              </div>
+            }
           </div>
         </div>
-      </div>
+      }
 
-      <button class="icon-btn" (click)="showLibrary = !showLibrary; refreshLibrary()" title="Library">
+      <button
+        type="button"
+        class="btn btn-primary header-add-btn"
+        (click)="openAddModal()"
+        [disabled]="isRunning || starting"
+        title="Add song from YouTube or local audio file"
+      >
+        <svg lucidePlus></svg>
+        <span>Add song</span>
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        (click)="cycleTheme()"
+        [title]="'Theme: ' + theme + ' (click to switch)'"
+        aria-label="Switch color theme"
+      >
+        @if (theme === 'light' || theme === 'sepia') {
+          <svg lucideSun></svg>
+        } @else {
+          <svg lucideMoon></svg>
+        }
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn"
+        [class.active]="showLibrary"
+        (click)="showLibrary = !showLibrary; refreshLibrary()"
+        title="Library"
+        aria-label="Open library"
+      >
         <svg lucideMusic></svg>
       </button>
-      <button class="icon-btn" (click)="openSettings()" title="Settings">
+      <button
+        type="button"
+        class="icon-btn"
+        (click)="openSettings()"
+        title="Settings"
+        aria-label="Open settings"
+      >
         <svg lucideSettings></svg>
+      </button>
+      <button
+        type="button"
+        class="icon-btn"
+        (click)="showShortcuts = true"
+        title="Keyboard shortcuts (?)"
+        aria-label="Keyboard shortcuts"
+      >
+        <svg lucideHelpCircle></svg>
       </button>
     </div>
   </header>
 
   <!-- ======================= Alerts ======================= -->
-  <div class="alert alert-error" *ngIf="error">
-    <svg lucideAlertCircle></svg>
-    <span>{{ error }}</span>
-    <button class="icon-btn" (click)="error = ''"><svg lucideX></svg></button>
-  </div>
-  <div class="alert alert-success" *ngIf="success">
-    <span>{{ success }}</span>
-    <button class="icon-btn" (click)="dismissSuccess()" title="Close"><svg lucideX></svg></button>
-  </div>
+  @if (error || audioService.loadError()) {
+    <div class="alert alert-error" role="alert">
+      <svg lucideAlertCircle></svg>
+      <span>{{ error || audioService.loadError() }}</span>
+      <button type="button" class="icon-btn" (click)="error = ''; audioService.loadError.set('')" aria-label="Dismiss error">
+        <svg lucideX></svg>
+      </button>
+    </div>
+  }
+  @if (success) {
+    <div class="alert alert-success" role="status">
+      <span>{{ success }}</span>
+      <button type="button" class="icon-btn" (click)="dismissSuccess()" title="Close" aria-label="Dismiss message">
+        <svg lucideX></svg>
+      </button>
+    </div>
+  }
 
   <main class="main-content">
     <!-- ======================= Library ======================= -->
-    <div class="glass-panel library" *ngIf="showLibrary">
-      <div class="panel-header">
-        <h2>Library</h2>
-        <button class="icon-btn" (click)="showLibrary = false"><svg lucideX></svg></button>
-      </div>
-      <div class="library-list">
-        <div class="library-row" *ngFor="let song of library" (click)="loadSong(song.song_id)">
-          <div class="library-title">
-            <strong>{{ song.title || song.song_id }}</strong>
-            <span class="library-artist">{{ song.artist }}</span>
-          </div>
-          <div class="library-stages">
-            <span
-              *ngFor="let name of stageOrder"
-              class="stage-pill"
-              [attr.data-state]="song.stages[name]"
-              [title]="name + ': ' + song.stages[name]"
-              >{{ stageInitials[name] }}</span
-            >
-          </div>
-          <button class="icon-btn danger" (click)="deleteSong(song.song_id, $event)" title="Delete">
+    @if (showLibrary) {
+      <div class="glass-panel library">
+        <div class="panel-header">
+          <h2>Library</h2>
+          <input
+            type="text"
+            name="librarySearch"
+            class="library-search"
+            [(ngModel)]="libraryQuery"
+            placeholder="Search songs or artists…"
+            aria-label="Search library"
+          />
+          <button type="button" class="icon-btn" (click)="showLibrary = false" aria-label="Close library">
             <svg lucideX></svg>
           </button>
         </div>
-        <div class="empty" *ngIf="library.length === 0">No songs yet. Paste a YouTube link to begin.</div>
+        <div class="library-list">
+          @for (song of filteredLibrary; track song.song_id) {
+            <div
+              class="library-row"
+              [class.current]="song.song_id === songId"
+              (click)="loadSong(song.song_id)"
+            >
+              <div class="library-title">
+                <strong dir="auto">{{ song.title }}</strong>
+                @if (song.artist) {
+                  <span class="library-artist" dir="auto">{{ song.artist }}</span>
+                }
+              </div>
+              <div class="library-stages" title="audio · stems · lyrics · chords · sheet">
+                @for (name of stageOrder; track name) {
+                  <span
+                    class="stage-pill"
+                    [attr.data-state]="song.stages[name] || 'pending'"
+                    [title]="name + ': ' + (song.stages[name] || 'pending')"
+                  >
+                    {{ stageInitials[name] }}
+                  </span>
+                }
+              </div>
+              <button
+                type="button"
+                class="icon-btn danger"
+                (click)="deleteSong(song.song_id, $event)"
+                title="Delete"
+                aria-label="Delete song"
+              >
+                <svg lucideTrash2></svg>
+              </button>
+            </div>
+          } @empty {
+            <div class="empty">
+              {{ library.length === 0 ? 'No songs yet. Add a YouTube link or audio file to begin.' : 'No matching songs.' }}
+            </div>
+          }
+        </div>
       </div>
-    </div>
+    }
 
     <!-- ======================= Lyrics choice ======================= -->
-    <div class="glass-panel centred" *ngIf="showChoiceModal">
-      <div class="panel-header">
-        <h2>{{ choiceIsVoluntary ? 'Replace the lyrics' : 'No lyrics found' }}</h2>
-        <button class="icon-btn" (click)="dismissChoice()" title="Close">
-          <svg lucideX></svg>
-        </button>
-      </div>
-      <p class="muted" *ngIf="!choiceIsVoluntary">{{ choiceReason }}</p>
-      <p class="muted" *ngIf="choiceIsVoluntary">
-        Paste the words you want and they will be timed against the recording, replacing
-        whatever is there now - or mark the song instrumental to drop its lyrics.
-      </p>
-
-      <div class="choice-grid">
-        <div class="choice-card" *ngIf="!choiceIsVoluntary">
-          <h3>Use the transcript</h3>
+    @if (showChoiceModal && !showLibrary) {
+      <div class="glass-panel centred">
+        <div class="panel-header">
+          <h2>{{ choiceIsVoluntary ? 'Replace the lyrics' : 'No lyrics found' }}</h2>
+          <button type="button" class="icon-btn" (click)="dismissChoice()" title="Close" aria-label="Close">
+            <svg lucideX></svg>
+          </button>
+        </div>
+        @if (!choiceIsVoluntary) {
+          <p class="muted">{{ choiceReason }}</p>
+        } @else {
           <p class="muted">
-            Keep what Whisper heard. Fast, but the words will contain mistakes and the
-            verse/chorus structure will only be a guess.
+            Paste the words you want and they will be timed against the recording, replacing
+            whatever is there now - or mark the song instrumental to drop its lyrics.
           </p>
-          <button class="btn btn-primary" (click)="submitChoice('ai')" [disabled]="choiceSubmitting">
-            Use transcript
-          </button>
-        </div>
+        }
 
-        <div class="choice-card">
-          <h3>Paste the lyrics</h3>
-          <p class="muted">
-            Paste the real lyrics and they will be aligned to the audio. Leave blank lines
-            between verses, or mark sections with [Chorus].
-          </p>
-          <!-- dir="auto" so Hebrew reads right-to-left from the first word typed. -->
-          <textarea [(ngModel)]="manualLyrics" dir="auto" placeholder="Paste lyrics here..."></textarea>
-          <button
-            class="btn btn-primary"
-            (click)="submitChoice('manual')"
-            [disabled]="choiceSubmitting || !manualLyrics.trim()"
-          >
-            {{ choiceSubmitting ? 'Starting...' : 'Align pasted lyrics' }}
-          </button>
-        </div>
-
-        <div class="choice-card">
-          <h3>It's instrumental</h3>
-          <p class="muted">
-            Nobody is singing here. Skip the lyrics entirely and build a
-            chords-only sheet of bar charts.
-          </p>
-          <button
-            class="btn btn-secondary"
-            (click)="submitChoice('instrumental')"
-            [disabled]="choiceSubmitting"
-          >
-            No lyrics &mdash; chords only
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- ======================= Run progress ======================= -->
-    <!-- From the click that starts a run until the next screen shows, or the
-         run is closed after failing - so `run`, not isRunning, decides it. -->
-    <div class="run-page" *ngIf="run && !showChoiceModal && !showLibrary">
-      <app-run-progress
-        [steps]="run.steps"
-        [heading]="run.heading"
-        doneHeading="Done — opening the review"
-        [songTitle]="run.songTitle"
-        [songArtist]="run.songArtist"
-        [outcome]="run.outcome"
-        [nextText]="runNextText"
-        (retry)="retryRun()"
-        (dismiss)="dismissRun()"
-      ></app-run-progress>
-    </div>
-
-    <!-- ======================= Empty state ======================= -->
-    <div class="glass-panel centred" *ngIf="!songId && !run && !showChoiceModal && !showLibrary">
-      <h2>Load a song</h2>
-      <p class="muted">Paste a YouTube link in the toolbar above, or open the library.</p>
-    </div>
-
-    <!-- ======================= Workspace ======================= -->
-    <div class="workspace" *ngIf="songId && !run && !showChoiceModal && !showLibrary">
-      <!-- Metadata. The sheet does not exist until the first sync, so the
-           lyrics carry the title and artist until then. -->
-      <div class="metadata-bar" *ngIf="sheet || lyrics">
-        <span class="song-title">{{ displayTitle }}</span>
-        <span class="song-artist" *ngIf="displayArtist">{{ displayArtist }}</span>
-        <span class="spacer"></span>
-        <span class="chip" *ngIf="lyrics">{{ lyrics.language }} &middot; {{ lyrics.source }}</span>
-        <button class="btn btn-secondary" *ngIf="view === 'sheet'" (click)="backToReview()">
-          Back to editing
-        </button>
-      </div>
-
-      <!-- ============ Review: lyrics beside chords, then sync ============ -->
-      <div class="review" *ngIf="view === 'review'">
-        <div class="review-panes">
-          <section class="glass-panel pane">
-            <header class="pane-header">
-              <svg lucideFileText></svg>
-              <h3>Lyrics</h3>
-              <span class="summary-meta" *ngIf="lyrics">
-                {{ lyrics.lines.length }} lines &middot; {{ lyrics.sections.length }} sections
-              </span>
-            </header>
-            <div class="pane-body">
-              <textarea
-                class="lyrics-editor"
-                [(ngModel)]="lyricsText"
-                (ngModelChange)="dirty = true"
-                [attr.dir]="lyricsDir"
-                placeholder="Lyrics will appear here..."
-              ></textarea>
-              <p class="muted small">Fix the words, or rename a [Section].</p>
+        <div class="choice-grid">
+          @if (!choiceIsVoluntary) {
+            <div class="choice-card">
+              <h3>Use the transcript</h3>
+              <p class="muted">
+                Keep what Whisper heard. Fast, but the words will contain mistakes and the
+                verse/chorus structure will only be a guess.
+              </p>
+              <button type="button" class="btn btn-primary" (click)="submitChoice('ai')" [disabled]="choiceSubmitting">
+                Use transcript
+              </button>
             </div>
-          </section>
+          }
 
-          <section class="glass-panel pane">
-            <header class="pane-header">
-              <svg lucideLayers></svg>
-              <h3>Chords</h3>
-              <span class="summary-meta" *ngIf="chords">
-                {{ chords.bars.length }} bars &middot; {{ chords.bpm }} bpm
-                <ng-container *ngIf="chords.key">&middot; {{ chords.key }}</ng-container>
-              </span>
-            </header>
-            <div class="pane-body">
-              <app-chord-grid
-                [chords]="chords"
-                [currentTime]="audioService.currentTime()"
-                (chordsChanged)="onChordsChanged($event)"
-                (seek)="handleSeek($event)"
-              ></app-chord-grid>
-            </div>
-          </section>
-        </div>
-
-        <div class="glass-panel review-actions">
-          <span class="muted small" *ngIf="dirty">Edited &mdash; sync to apply.</span>
-          <span class="muted small" *ngIf="!dirty">
-            Correct anything wrong on either side, then sync to build the sheet.
-          </span>
-          <span class="spacer"></span>
-          <button
-            class="btn btn-secondary"
-            (click)="openLyricsPaste()"
-            [disabled]="syncing"
-            title="Paste the real lyrics and align them to the audio"
-          >
-            Paste lyrics
-          </button>
-          <button
-            class="btn btn-secondary"
-            (click)="rerun(2)"
-            [disabled]="syncing"
-            title="Transcribe and look up the lyrics again"
-          >
-            Re-run lyrics
-          </button>
-          <button
-            class="btn btn-secondary"
-            (click)="rerun(3)"
-            [disabled]="syncing"
-            title="Extract the chords again with the current tuning"
-          >
-            Re-run chords
-          </button>
-          <button class="btn btn-primary" (click)="sync()" [disabled]="syncing || !lyrics || !chords">
-            {{ syncing ? 'Syncing...' : 'Sync' }}
-          </button>
-        </div>
-      </div>
-
-      <!-- ======================= Sheet ======================= -->
-      <div class="glass-panel panel sheet-panel" *ngIf="view === 'sheet'">
-        <header class="pane-header">
-          <svg lucideMusic></svg>
-          <h3>Song sheet</h3>
-          <span class="summary-meta" *ngIf="sheet">{{ sheet.blocks.length }} blocks</span>
-        </header>
-        <div class="panel-body">
-          <div class="panel-actions top">
-            <div class="mode-toggle">
-              <button class="btn" [class.btn-primary]="sheetMode === 'view'" [class.btn-secondary]="sheetMode !== 'view'" (click)="sheetMode = 'view'">View</button>
-              <button class="btn" [class.btn-primary]="sheetMode === 'edit'" [class.btn-secondary]="sheetMode !== 'edit'" (click)="sheetMode = 'edit'">Edit</button>
-            </div>
-            <span class="spacer"></span>
-            <button class="btn btn-primary" (click)="exportToSongbook()" [disabled]="isExporting || !sheet">
-              {{ isExporting ? 'Exporting...' : 'Export to songbook' }}
+          <div class="choice-card">
+            <h3>Paste the lyrics</h3>
+            <p class="muted">
+              Paste the real lyrics and they will be aligned to the audio. Leave blank lines
+              between verses, or mark sections with [Chorus].
+            </p>
+            <textarea name="manualLyrics" [(ngModel)]="manualLyrics" dir="auto" placeholder="Paste lyrics here..."></textarea>
+            <button
+              type="button"
+              class="btn btn-primary"
+              (click)="submitChoice('manual')"
+              [disabled]="choiceSubmitting || !manualLyrics.trim()"
+            >
+              {{ choiceSubmitting ? 'Starting...' : 'Align pasted lyrics' }}
             </button>
           </div>
-          <app-sheet-view
-            [sheet]="sheet"
-            [currentTime]="audioService.currentTime()"
-            [editable]="sheetMode === 'edit'"
-            (blockChanged)="onSheetBlockChanged($event)"
-            (seek)="handleSeek($event)"
-          ></app-sheet-view>
+
+          <div class="choice-card">
+            <h3>It's instrumental</h3>
+            <p class="muted">
+              Nobody is singing here. Skip the lyrics entirely and build a
+              chords-only sheet of bar charts.
+            </p>
+            <button
+              type="button"
+              class="btn btn-secondary"
+              (click)="submitChoice('instrumental')"
+              [disabled]="choiceSubmitting"
+            >
+              No lyrics &mdash; chords only
+            </button>
+          </div>
         </div>
       </div>
-    </div>
+    }
+
+    <!-- ======================= Run progress ======================= -->
+    @if (run && !showChoiceModal && !showLibrary) {
+      <div class="run-page">
+        <app-run-progress
+          [steps]="run.steps"
+          [heading]="run.heading"
+          doneHeading="Done — opening the review"
+          [songTitle]="run.songTitle"
+          [songArtist]="run.songArtist"
+          [outcome]="run.outcome"
+          [nextText]="runNextText"
+          (retry)="retryRun()"
+          (dismiss)="dismissRun()"
+        ></app-run-progress>
+      </div>
+    }
+
+    <!-- ======================= Empty state / Quick Add ======================= -->
+    @if (!songId && !run && !showChoiceModal && !showLibrary) {
+      <div
+        class="glass-panel centred landing-panel"
+        [class.drag-over]="isDraggingFile"
+        (dragover)="onFileDragOver($event)"
+        (dragleave)="isDraggingFile = false"
+        (drop)="onFileDrop($event)"
+      >
+        <h2>Analyze &amp; practise any song</h2>
+        <p class="muted">
+          Paste a YouTube link or drop an audio/video file (WAV, MP3, FLAC, M4A, OGG) to extract aligned chords and lyrics.
+        </p>
+
+        <div class="landing-form">
+          <input
+            type="text"
+            name="landingYoutubeUrl"
+            [(ngModel)]="youtubeUrl"
+            placeholder="Paste a YouTube URL…"
+            (keydown.enter)="startFromYoutube()"
+            aria-label="YouTube URL"
+          />
+          <select name="landingLanguage" [(ngModel)]="selectedLanguage" title="Language of the lyrics" aria-label="Lyrics language">
+            <option value="auto">Auto language</option>
+            <option value="en">English</option>
+            <option value="he">Hebrew</option>
+          </select>
+          <button
+            type="button"
+            class="btn btn-primary"
+            (click)="startFromYoutube()"
+            [disabled]="!youtubeUrl.trim() || isRunning || starting"
+          >
+            Extract &amp; Align
+          </button>
+        </div>
+
+        <div class="landing-actions">
+          <label class="btn btn-secondary file-upload-btn">
+            <svg lucideUpload></svg>
+            <span>Upload audio file</span>
+            <input
+              type="file"
+              name="landingAudioFile"
+              hidden
+              accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.mp4,.webm"
+              (change)="onFileInputChange($event); startFromFile()"
+            />
+          </label>
+          <button type="button" class="btn btn-secondary" (click)="showLibrary = true; refreshLibrary()">
+            <svg lucideMusic></svg>
+            <span>Open library ({{ library.length }})</span>
+          </button>
+        </div>
+      </div>
+    }
+
+    <!-- ======================= Workspace ======================= -->
+    @if (songId && !run && !showChoiceModal && !showLibrary) {
+      <div class="workspace">
+        @if ((sheet || lyrics) && !stageFullscreen) {
+          <div class="metadata-bar">
+            <span class="song-title" dir="auto">{{ displayTitle }}</span>
+            @if (displayArtist) {
+              <span class="song-artist" dir="auto">{{ displayArtist }}</span>
+            }
+            @if (displayedKey) {
+              <span class="chip key-chip">{{ displayedKey }}@if (capo > 0) { (Capo {{ capo }})}</span>
+            }
+            <span class="spacer"></span>
+            @if (lyrics) {
+              <span class="chip">{{ lyrics.language }} &middot; {{ lyrics.source }}</span>
+            }
+            @if (view === 'sheet') {
+              <button type="button" class="btn btn-secondary" (click)="backToReview()">
+                Edit lyrics &amp; chords
+              </button>
+            } @else if (sheet) {
+              <button type="button" class="btn btn-secondary" (click)="view = 'sheet'">
+                View song sheet
+              </button>
+            }
+          </div>
+        }
+
+        <!-- ============ Review: lyrics beside chords, then sync ============ -->
+        @if (view === 'review') {
+          <div class="review">
+            <div class="review-panes">
+              <section class="glass-panel pane">
+                <header class="pane-header">
+                  <svg lucideFileText></svg>
+                  <h3>Lyrics</h3>
+                  @if (lyrics) {
+                    <span class="summary-meta">
+                      {{ lyrics.lines.length }} lines &middot; {{ lyrics.sections.length }} sections
+                    </span>
+                  }
+                </header>
+                <div class="pane-body">
+                  <textarea
+                    name="lyricsEditor"
+                    class="lyrics-editor"
+                    [(ngModel)]="lyricsText"
+                    (ngModelChange)="dirty = true"
+                    [attr.dir]="lyricsDir"
+                    placeholder="Lyrics will appear here..."
+                  ></textarea>
+                </div>
+              </section>
+
+              <section class="glass-panel pane">
+                <header class="pane-header">
+                  <svg lucideLayers></svg>
+                  <h3>Chords</h3>
+                  @if (chords) {
+                    <span class="summary-meta">
+                      {{ chords.bars.length }} bars &middot; {{ chords.bpm }} bpm
+                      @if (displayedKey) {
+                        <span> &middot; {{ displayedKey }}</span>
+                      }
+                    </span>
+                  }
+                </header>
+                <div class="pane-body">
+                  <app-chord-grid
+                    [chords]="chords"
+                    [currentTime]="audioService.currentTime()"
+                    [transpose]="transpose"
+                    [capo]="capo"
+                    [preferFlats]="preferFlats"
+                    [loopRange]="audioService.loopRange()"
+                    (chordsChanged)="onChordsChanged($event)"
+                    (seek)="handleSeek($event)"
+                    (loopBar)="loopBar($event)"
+                    (clearLoop)="audioService.clearLoop(); loopPointA = null"
+                  ></app-chord-grid>
+                </div>
+              </section>
+            </div>
+
+            <div class="glass-panel review-actions">
+              @if (dirty) {
+                <span class="muted small">Edited &mdash; sync to apply.</span>
+              } @else {
+                <span class="muted small">Correct anything wrong on either side, then sync to build the sheet.</span>
+              }
+              <span class="spacer"></span>
+              <select name="reviewLanguage" [(ngModel)]="selectedLanguage" title="Language for re-running lyrics" aria-label="Lyrics language">
+                <option value="auto">Auto</option>
+                <option value="en">English</option>
+                <option value="he">Hebrew</option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-secondary"
+                (click)="openLyricsPaste()"
+                [disabled]="syncing"
+                title="Paste the real lyrics and align them to the audio"
+              >
+                Paste lyrics
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary"
+                (click)="rerun(2)"
+                [disabled]="syncing"
+                title="Transcribe and look up the lyrics again"
+              >
+                Re-run lyrics
+              </button>
+              <button
+                type="button"
+                class="btn btn-secondary"
+                (click)="rerun(3)"
+                [disabled]="syncing"
+                title="Extract the chords again with the current tuning"
+              >
+                Re-run chords
+              </button>
+              <button type="button" class="btn btn-primary" (click)="sync()" [disabled]="syncing || !lyrics || !chords">
+                {{ syncing ? 'Syncing...' : 'Sync' }}
+              </button>
+            </div>
+          </div>
+        }
+
+        <!-- ======================= Sheet ======================= -->
+        @if (view === 'sheet') {
+          <div class="glass-panel panel sheet-panel">
+            @if (!stageFullscreen) {
+              <header class="pane-header">
+                <svg lucideMusic></svg>
+                <h3>Song sheet</h3>
+                @if (sheet) {
+                  <span class="summary-meta">{{ sheet.blocks.length }} blocks</span>
+                }
+              </header>
+            }
+
+            <div class="panel-body">
+              <div class="sheet-toolbar no-print">
+                <div class="mode-toggle">
+                  <button type="button" class="btn" [class.btn-primary]="sheetMode === 'view'" [class.btn-secondary]="sheetMode !== 'view'" (click)="sheetMode = 'view'">View</button>
+                  <button type="button" class="btn" [class.btn-primary]="sheetMode === 'edit'" [class.btn-secondary]="sheetMode !== 'edit'" (click)="sheetMode = 'edit'">Edit</button>
+                </div>
+
+                <div class="tool-group" title="Transpose & Capo">
+                  <button type="button" class="btn btn-secondary mini" (click)="shiftTranspose(-1)" aria-label="Transpose down">−1</button>
+                  <span class="tool-readout">
+                    Key {{ displayedKey || (transpose > 0 ? '+' + transpose : transpose) }}
+                  </span>
+                  <button type="button" class="btn btn-secondary mini" (click)="shiftTranspose(1)" aria-label="Transpose up">+1</button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary mini"
+                    (click)="toggleEnharmonic()"
+                    title="Toggle sharp (#) / flat (b) spelling"
+                  >
+                    {{ effectiveFlats ? '♭' : '♯' }}
+                  </button>
+                  <label class="capo-label">
+                    <span>Capo</span>
+                    <select name="capoFret" [(ngModel)]="capo" aria-label="Capo fret">
+                      @for (c of capoOptions; track c) {
+                        <option [ngValue]="c">{{ c }}</option>
+                      }
+                    </select>
+                  </label>
+                  @if (transpose !== 0 || capo !== 0 || preferFlats !== null) {
+                    <button type="button" class="btn btn-secondary mini" (click)="resetTransposeAndCapo()" title="Reset transpose and capo">
+                      Reset
+                    </button>
+                  }
+                </div>
+
+                <div class="tool-group">
+                  <button type="button" class="btn btn-secondary mini" (click)="changeFontScale(-0.1)" title="Decrease text size">A−</button>
+                  <button type="button" class="btn btn-secondary mini" (click)="changeFontScale(0.1)" title="Increase text size">A+</button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary mini"
+                    [class.active]="followScroll"
+                    (click)="followScroll = !followScroll"
+                    title="Auto-scroll sheet to follow playback"
+                  >
+                    Follow
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary mini"
+                    [class.active]="showDiagrams"
+                    (click)="showDiagrams = !showDiagrams"
+                    title="Show guitar & piano chord diagrams"
+                  >
+                    Diagrams
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-secondary mini"
+                    [class.active]="stageFullscreen"
+                    (click)="stageFullscreen = !stageFullscreen"
+                    [title]="stageFullscreen ? 'Exit stage mode (Esc)' : 'Stage fullscreen'"
+                  >
+                    @if (stageFullscreen) {
+                      <svg lucideMinimize2></svg>
+                    } @else {
+                      <svg lucideMaximize2></svg>
+                    }
+                  </button>
+                </div>
+
+                <span class="spacer"></span>
+
+                <div class="tool-group">
+                  <button type="button" class="btn btn-secondary mini" (click)="copySheetToClipboard()" title="Copy sheet to clipboard">
+                    <svg lucideCopy></svg><span>Copy</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary mini" (click)="downloadSheet('txt')" title="Download plain text">
+                    <svg lucideDownload></svg><span>.txt</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary mini" (click)="downloadSheet('cho')" title="Download ChordPro (.cho)">
+                    <svg lucideDownload></svg><span>.cho</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary mini" (click)="downloadSheet('json')" title="Download Songbook JSON">
+                    <svg lucideDownload></svg><span>.json</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary mini" (click)="printSheet()" title="Print / Save as PDF">
+                    <svg lucidePrinter></svg><span>Print</span>
+                  </button>
+                  <button type="button" class="btn btn-primary" (click)="exportToSongbook()" [disabled]="isExporting || !sheet">
+                    {{ isExporting ? 'Saving...' : 'Export to songbook' }}
+                  </button>
+                </div>
+              </div>
+
+              @if (showDiagrams && songChordsList.length > 0) {
+                <app-chord-diagrams
+                  [chords]="songChordsList"
+                  [activeChord]="nowAndNextChords.now"
+                ></app-chord-diagrams>
+              }
+
+              <app-sheet-view
+                [sheet]="sheet"
+                [currentTime]="audioService.currentTime()"
+                [editable]="sheetMode === 'edit'"
+                [transpose]="transpose"
+                [capo]="capo"
+                [preferFlats]="preferFlats"
+                [follow]="followScroll"
+                [fontScale]="sheetFontScale"
+                [isPlaying]="audioService.isPlaying()"
+                (blockChanged)="onSheetBlockChanged($event)"
+                (seek)="handleSeek($event)"
+              ></app-sheet-view>
+            </div>
+          </div>
+        }
+      </div>
+    }
   </main>
 
-  <!-- ======================= Sync ======================= -->
-  <!-- Over the review, which stays visible behind it - and cannot be typed
-       into while the corrections are being saved. -->
-  <div class="modal-backdrop run-backdrop" *ngIf="syncRun">
-    <app-run-progress
-      [steps]="syncRun.steps"
-      heading="Building your song sheet"
-      doneHeading="Sheet ready — opening it"
-      [songTitle]="displayTitle"
-      [songArtist]="displayArtist"
-      [outcome]="syncRun.outcome"
-      nextText="The song sheet opens as soon as it is laid out. You can come back and edit at any time."
-      dismissLabel="Back to editing"
-      (retry)="sync()"
-      (dismiss)="closeSync()"
-    ></app-run-progress>
-  </div>
-
-  <!-- ======================= Settings ======================= -->
-  <div class="modal-backdrop" *ngIf="showSettingsModal">
-    <div class="glass-panel modal">
-      <div class="panel-header">
-        <h2><svg lucideSettings></svg> Settings</h2>
-        <button class="icon-btn" (click)="showSettingsModal = false"><svg lucideX></svg></button>
-      </div>
-
-      <div class="settings-body">
-        <label class="field">
-          <span>Library directory</span>
-          <input type="text" [(ngModel)]="config.library_dir" />
-          <small class="muted">Each song gets a folder here holding its audio and stage artifacts.</small>
-        </label>
-
-        <label class="field">
-          <span>Songbook sheets directory</span>
-          <input type="text" [(ngModel)]="config.sheets_dir" [placeholder]="config.sheets_dir_default || ''" />
-          <small class="muted">
-            Where "Export to songbook" writes its JSON files - import one in songbook with
-            Add song, then Import JSON. Leave it empty to use the folder shown.
-          </small>
-        </label>
-
-        <label class="field">
-          <span>YouTube cookies file</span>
-          <input type="text" [(ngModel)]="config.cookies_file" placeholder="cookies.txt" />
-          <small class="muted">
-            Needed when YouTube answers "Sign in to confirm you're not a bot". Export
-            cookies.txt with a browser extension while signed in to YouTube. A file named
-            cookies.txt next to the app is used automatically, with no setting here.
-          </small>
-        </label>
-
-        <label class="field">
-          <span>Or read cookies from a browser</span>
-          <input type="text" [(ngModel)]="config.cookies_browser" placeholder="firefox" />
-          <small class="muted">
-            Used only when no cookies file is set. On Windows, firefox works; Chrome and
-            Edge encrypt their cookie store so they cannot be read.
-          </small>
-        </label>
-
-        <label class="field">
-          <span>Separate every song into stems</span>
-          <span class="field-row">
-            <input type="checkbox" [(ngModel)]="config.stems_enabled" name="stemsEnabled" />
-            <input
-              type="text"
-              [(ngModel)]="config.stems_model"
-              name="stemsModel"
-              placeholder="htdemucs"
-            />
-          </span>
-          <small class="muted">
-            Splits each song into vocals, drums, bass and the rest, which the player
-            turns into faders and stage 2 transcribes instead of the full mix. It adds
-            about three-quarters of the song's length on a computer without a graphics
-            card. Turned off, songs import from the full mix instead. The box on the
-            right names the model.
-          </small>
-        </label>
-
-        <button class="btn btn-secondary advanced-toggle" (click)="showAdvanced = !showAdvanced">
-          {{ showAdvanced ? 'Hide' : 'Show' }} chord-detection tuning
-        </button>
-
-        <div class="advanced" *ngIf="showAdvanced">
-          <p class="muted small">
-            These affect how the three engines are combined. Change them, then use
-            "Re-run chords" on a song to hear the difference.
-          </p>
-
-          <h4>Engine trust</h4>
-          <div class="field-grid">
-            <label class="field"><span>librosa</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.librosa_match" /></label>
-            <label class="field"><span>Essentia</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.essentia_match" /></label>
-            <label class="field"><span>madmom</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.madmom_match" /></label>
-            <label class="field"><span>Silence bias</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.none_state_bias" /></label>
+  <!-- ======================= Add Song Modal ======================= -->
+  @if (showAddModal) {
+    <div class="modal-backdrop" (click)="showAddModal = false">
+      <div class="glass-panel modal" (click)="$event.stopPropagation()">
+        <div class="panel-header">
+          <h2><svg lucidePlus></svg> Add song</h2>
+          <button type="button" class="icon-btn" (click)="showAddModal = false" aria-label="Close">
+            <svg lucideX></svg>
+          </button>
+        </div>
+        <div class="settings-body">
+          <div class="field">
+            <span>From YouTube</span>
+            <div class="add-row">
+              <input
+                type="text"
+                name="modalYoutubeUrl"
+                [(ngModel)]="youtubeUrl"
+                placeholder="https://www.youtube.com/watch?v=..."
+                (keydown.enter)="startFromYoutube()"
+              />
+              <button
+                type="button"
+                class="btn btn-primary"
+                (click)="startFromYoutube()"
+                [disabled]="!youtubeUrl.trim() || isRunning || starting"
+              >
+                Import
+              </button>
+            </div>
+            <small class="muted">Need browser login cookies for age/bot checks? Configure cookies in Settings.</small>
           </div>
 
-          <h4>Chord movement</h4>
-          <div class="field-grid">
-            <label class="field"><span>Stay on chord</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.self_transition" /></label>
-            <label class="field"><span>Same root</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.same_root_diff_quality" /></label>
-            <label class="field"><span>1 step of 5ths</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.circle_of_fifths_dist_1" /></label>
-            <label class="field"><span>2 steps of 5ths</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.circle_of_fifths_dist_2" /></label>
-            <label class="field"><span>Unrelated</span>
-              <input type="number" step="0.0001" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.unrelated_chord" /></label>
+          <div
+            class="drop-zone"
+            [class.drag-over]="isDraggingFile"
+            (dragover)="onFileDragOver($event)"
+            (dragleave)="isDraggingFile = false"
+            (drop)="onFileDrop($event)"
+          >
+            <svg lucideUpload></svg>
+            <p>
+              <strong>Upload a local audio or video file</strong><br />
+              <span class="muted small">Drag &amp; drop here, or browse (WAV, MP3, M4A, FLAC, OGG, AAC, OPUS, MP4, WebM)</span>
+            </p>
+            <label class="btn btn-secondary">
+              <span>Choose file…</span>
+              <input
+                type="file"
+                name="modalAudioFile"
+                hidden
+                accept=".wav,.mp3,.m4a,.flac,.ogg,.aac,.opus,.mp4,.webm"
+                (change)="onFileInputChange($event)"
+              />
+            </label>
+            @if (selectedFile; as file) {
+              <div class="selected-file-row">
+                <span>{{ file.name }}</span>
+                <button type="button" class="btn btn-primary" (click)="startFromFile(file)" [disabled]="isRunning || starting">
+                  Start upload
+                </button>
+              </div>
+            }
           </div>
 
-          <h4>Key</h4>
-          <label class="field checkbox">
-            <input type="checkbox" [(ngModel)]="fusion.key_prior.enabled" />
-            <span>Favour chords that belong to the detected key</span>
+          <label class="field">
+            <span>Lyrics language hint</span>
+            <select name="modalLanguage" [(ngModel)]="selectedLanguage">
+              <option value="auto">Auto-detect</option>
+              <option value="en">English</option>
+              <option value="he">Hebrew</option>
+            </select>
           </label>
-          <div class="field-grid" *ngIf="fusion.key_prior.enabled">
-            <label class="field"><span>In key</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.key_prior.diatonic" /></label>
-            <label class="field"><span>Borrowed</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.key_prior.same_root" /></label>
-            <label class="field"><span>Out of key</span>
-              <input type="number" step="0.01" min="0" max="1" [(ngModel)]="fusion.key_prior.foreign" /></label>
-          </div>
-
-          <h4>Noise removal</h4>
-          <div class="field-grid">
-            <label class="field"><span>Min chord length (beats)</span>
-              <input type="number" step="1" min="0" max="8" [(ngModel)]="cleanup.min_chord_beats" /></label>
-            <label class="field"><span>Snap bar at</span>
-              <input type="number" step="0.05" min="0" max="1" [(ngModel)]="cleanup.bar_snap_threshold" /></label>
-          </div>
-          <label class="field checkbox">
-            <input type="checkbox" [(ngModel)]="cleanup.fill_isolated_silence" />
-            <span>Bridge single silent beats inside a chord</span>
-          </label>
-
-          <button class="btn btn-secondary" (click)="resetTuning()">Reset to defaults</button>
         </div>
       </div>
+    </div>
+  }
 
-      <div class="panel-actions">
-        <span class="muted">{{ settingsMessage }}</span>
-        <span class="spacer"></span>
-        <button class="btn btn-secondary" (click)="showSettingsModal = false">Cancel</button>
-        <button class="btn btn-primary" (click)="saveSettings()" [disabled]="!configLoaded">Save</button>
+  <!-- ======================= Sync ======================= -->
+  @if (syncRun) {
+    <div class="modal-backdrop run-backdrop">
+      <app-run-progress
+        [steps]="syncRun.steps"
+        heading="Building your song sheet"
+        doneHeading="Sheet ready — opening it"
+        [songTitle]="displayTitle"
+        [songArtist]="displayArtist"
+        [outcome]="syncRun.outcome"
+        nextText="The song sheet opens as soon as it is laid out. You can come back and edit at any time."
+        dismissLabel="Back to editing"
+        (retry)="sync()"
+        (dismiss)="closeSync()"
+      ></app-run-progress>
+    </div>
+  }
+
+  <!-- ======================= Keyboard Shortcuts ======================= -->
+  @if (showShortcuts) {
+    <div class="modal-backdrop" (click)="showShortcuts = false">
+      <div class="glass-panel modal modal-sm" (click)="$event.stopPropagation()">
+        <div class="panel-header">
+          <h2><svg lucideHelpCircle></svg> Keyboard shortcuts</h2>
+          <button type="button" class="icon-btn" (click)="showShortcuts = false" aria-label="Close">
+            <svg lucideX></svg>
+          </button>
+        </div>
+        <dl class="shortcuts-list">
+          <div><dt><kbd>Space</kbd></dt><dd>Play / Pause</dd></div>
+          <div><dt><kbd>&larr;</kbd> / <kbd>&rarr;</kbd></dt><dd>Seek &minus;5s / +5s (hold <kbd>Shift</kbd> for &plusmn;0.5s)</dd></div>
+          <div><dt><kbd>[</kbd> / <kbd>]</kbd></dt><dd>Set A–B loop start / end markers</dd></div>
+          <div><dt><kbd>L</kbd></dt><dd>Loop current bar (or clear active loop)</dd></div>
+          <div><dt><kbd>Esc</kbd></dt><dd>Exit stage mode or close active dialog</dd></div>
+          <div><dt><kbd>?</kbd></dt><dd>Show or hide shortcuts</dd></div>
+        </dl>
       </div>
     </div>
-  </div>
+  }
+
+  <!-- ======================= Settings ======================= -->
+  @if (showSettingsModal) {
+    <div class="modal-backdrop" (click)="showSettingsModal = false">
+      <div class="glass-panel modal" (click)="$event.stopPropagation()">
+        <div class="panel-header">
+          <h2><svg lucideSettings></svg> Settings</h2>
+          <button type="button" class="icon-btn" (click)="showSettingsModal = false" aria-label="Close settings">
+            <svg lucideX></svg>
+          </button>
+        </div>
+
+        <div class="settings-body">
+          <div class="field">
+            <span>Theme</span>
+            <div class="theme-pills">
+              @for (t of themes; track t.id) {
+                <button
+                  type="button"
+                  class="btn btn-secondary mini"
+                  [class.active]="theme === t.id"
+                  (click)="applyTheme(t.id)"
+                >
+                  {{ t.label }}
+                </button>
+              }
+            </div>
+          </div>
+
+          <label class="field">
+            <span>Library directory</span>
+            <input type="text" name="libraryDir" [(ngModel)]="config.library_dir" />
+            <small class="muted">Each song gets a folder here holding its audio and stage artifacts.</small>
+          </label>
+
+          <label class="field">
+            <span>Songbook sheets directory</span>
+            <input type="text" name="sheetsDir" [(ngModel)]="config.sheets_dir" [placeholder]="config.sheets_dir_default || ''" />
+            <small class="muted">
+              Where "Export to songbook" writes its JSON files - import one in songbook with
+              Add song, then Import JSON. Leave it empty to use the folder shown.
+            </small>
+          </label>
+
+          <label class="field">
+            <span>YouTube cookies file</span>
+            <input type="text" name="cookiesFile" [(ngModel)]="config.cookies_file" placeholder="cookies.txt" />
+            <small class="muted">
+              Needed when YouTube answers "Sign in to confirm you're not a bot". Export
+              cookies.txt with a browser extension while signed in to YouTube. A file named
+              cookies.txt next to the app is used automatically, with no setting here.
+            </small>
+          </label>
+
+          <label class="field">
+            <span>Or read cookies from a browser</span>
+            <input type="text" name="cookiesBrowser" [(ngModel)]="config.cookies_browser" placeholder="firefox" />
+            <small class="muted">
+              Used only when no cookies file is set. On Windows, firefox works; Chrome and
+              Edge encrypt their cookie store so they cannot be read.
+            </small>
+          </label>
+
+          <label class="field">
+            <span>Separate every song into stems</span>
+            <span class="field-row">
+              <input type="checkbox" [(ngModel)]="config.stems_enabled" name="stemsEnabled" />
+              <input
+                type="text"
+                [(ngModel)]="config.stems_model"
+                name="stemsModel"
+                placeholder="htdemucs"
+              />
+            </span>
+            <small class="muted">
+              Splits each song into vocals, drums, bass and the rest, which the player
+              turns into faders and stage 2 transcribes instead of the full mix. It adds
+              about three-quarters of the song's length on a computer without a graphics
+              card. Turned off, songs import from the full mix instead. The box on the
+              right names the model.
+            </small>
+          </label>
+
+          <button type="button" class="btn btn-secondary advanced-toggle" (click)="showAdvanced = !showAdvanced">
+            {{ showAdvanced ? 'Hide' : 'Show' }} chord-detection tuning
+          </button>
+
+          @if (showAdvanced) {
+            <div class="advanced">
+              <p class="muted small">
+                These affect how the three engines are combined. Change them, then use
+                "Re-run chords" on a song to hear the difference.
+              </p>
+
+              <h4>Engine trust</h4>
+              <div class="field-grid">
+                <label class="field"><span>librosa</span>
+                  <input type="number" name="librosaWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.librosa_match" /></label>
+                <label class="field"><span>Essentia</span>
+                  <input type="number" name="essentiaWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.essentia_match" /></label>
+                <label class="field"><span>madmom</span>
+                  <input type="number" name="madmomWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.madmom_match" /></label>
+                <label class="field"><span>Silence bias</span>
+                  <input type="number" name="noneBiasWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.none_state_bias" /></label>
+              </div>
+
+              <h4>Chord movement</h4>
+              <div class="field-grid">
+                <label class="field"><span>Stay on chord</span>
+                  <input type="number" name="selfTransition" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.self_transition" /></label>
+                <label class="field"><span>Same root</span>
+                  <input type="number" name="sameRootTransition" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.same_root_diff_quality" /></label>
+                <label class="field"><span>1 step of 5ths</span>
+                  <input type="number" name="fifths1Transition" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.circle_of_fifths_dist_1" /></label>
+                <label class="field"><span>2 steps of 5ths</span>
+                  <input type="number" name="fifths2Transition" step="0.01" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.circle_of_fifths_dist_2" /></label>
+                <label class="field"><span>Unrelated</span>
+                  <input type="number" name="unrelatedTransition" step="0.0001" min="0" max="1" [(ngModel)]="fusion.transition_probabilities.unrelated_chord" /></label>
+              </div>
+
+              <h4>Key</h4>
+              <label class="field checkbox">
+                <input type="checkbox" name="keyPriorEnabled" [(ngModel)]="fusion.key_prior.enabled" />
+                <span>Favour chords that belong to the detected key</span>
+              </label>
+              @if (fusion.key_prior.enabled) {
+                <div class="field-grid">
+                  <label class="field"><span>In key</span>
+                    <input type="number" name="keyDiatonic" step="0.01" min="0" max="1" [(ngModel)]="fusion.key_prior.diatonic" /></label>
+                  <label class="field"><span>Borrowed</span>
+                    <input type="number" name="keySameRoot" step="0.01" min="0" max="1" [(ngModel)]="fusion.key_prior.same_root" /></label>
+                  <label class="field"><span>Out of key</span>
+                    <input type="number" name="keyForeign" step="0.01" min="0" max="1" [(ngModel)]="fusion.key_prior.foreign" /></label>
+                </div>
+              }
+
+              <h4>Noise removal</h4>
+              <div class="field-grid">
+                <label class="field"><span>Min chord length (beats)</span>
+                  <input type="number" name="minChordBeats" step="1" min="0" max="8" [(ngModel)]="cleanup.min_chord_beats" /></label>
+                <label class="field"><span>Snap bar at</span>
+                  <input type="number" name="barSnapThreshold" step="0.05" min="0" max="1" [(ngModel)]="cleanup.bar_snap_threshold" /></label>
+              </div>
+              <label class="field checkbox">
+                <input type="checkbox" name="fillIsolatedSilence" [(ngModel)]="cleanup.fill_isolated_silence" />
+                <span>Bridge single silent beats inside a chord</span>
+              </label>
+
+              <button type="button" class="btn btn-secondary" (click)="resetTuning()">Reset to defaults</button>
+            </div>
+          }
+        </div>
+
+        <div class="panel-actions">
+          <span class="muted">{{ settingsMessage }}</span>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-secondary" (click)="showSettingsModal = false">Cancel</button>
+          <button type="button" class="btn btn-primary" (click)="saveSettings()" [disabled]="!configLoaded">Save</button>
+        </div>
+      </div>
+    </div>
+  }
 </div>

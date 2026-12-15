@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from enum import Enum
+from enum import StrEnum
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 def utcnow() -> str:
     """Current UTC time as an ISO-8601 string."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 class Artifact(BaseModel):
@@ -118,7 +118,7 @@ class StemsDoc(Artifact):
 # ---------------------------------------------------------------------------
 
 
-class SectionKind(str, Enum):
+class SectionKind(StrEnum):
     """Structural role of a block of lyrics.
 
     ``intro``/``solo``/``outro`` only appear on instrumental blocks in the
@@ -174,7 +174,7 @@ class Section(Artifact):
         return self.line_start <= line_index <= self.line_end
 
 
-class LyricsSource(str, Enum):
+class LyricsSource(StrEnum):
     LRCLIB = "lrclib"
     GENIUS = "genius"
     MANUAL = "manual"
@@ -338,7 +338,7 @@ class SheetDoc(Artifact):
 # ---------------------------------------------------------------------------
 
 
-class StageState(str, Enum):
+class StageState(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
     DONE = "done"

@@ -93,6 +93,10 @@ def enforce_minimum_duration(labels: list[str], min_beats: int) -> list[str]:
                 winner = following
             elif following is None:
                 winner = previous
+            elif previous.label == NO_CHORD and following.label != NO_CHORD:
+                winner = following
+            elif following.label == NO_CHORD and previous.label != NO_CHORD:
+                winner = previous
             else:
                 winner = previous if previous.length >= following.length else following
 

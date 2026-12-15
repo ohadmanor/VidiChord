@@ -14,29 +14,35 @@ before are handled properly here:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
+from contextlib import suppress
+from datetime import datetime, timedelta, timezone
+import json
 import mimetypes
 import re
 from pathlib import Path
 from typing import Any, Iterator
 
-from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+import numpy as np
 from pydantic import BaseModel
+import soundfile as sf
 
 from . import __version__
 from .chords.cleanup import CleanupConfig
 from .chords.fusion import FusionConfig
 from .config import DEFAULT_SHEETS_DIR, PORT, Settings, frontend_dir
 from .jobs import JobManager
-from .models import STEM_NAMES, ChordsDoc, LyricsDoc, SheetDoc, SourceDoc, StemsDoc
+from .models import STEM_NAMES, ChordsDoc, LyricsDoc, SheetDoc, SourceDoc, StageState, StemsDoc
 # REVIEW_FINAL_STAGE is stage 3: stage 4 lays the sheet out from the lyrics and
 # the chords, so running it before either has been corrected wastes the work -
 # the sheet is built on demand instead, by POST /api/songs/{id}/sync. It lives
 # in the pipeline, which needs it to work out how far a run should go.
 from .pipeline import REVIEW_FINAL_STAGE, StageContext, run_stage, stages_from
 from .pipeline import stage1_audio
-from .project import SongProject, summarise
+from .project import SongProject, _atomic_write, audio_fingerprint, summarise
 from .sheet import export
 
 _ALLOWED_ORIGINS = [
@@ -49,6 +55,18 @@ _ALLOWED_ORIGINS = [
 
 _RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 _CHUNK = 1 << 18
+_MAX_UPLOAD_BYTES = 512 * 1024 * 1024
+_AUDIO_MIME_TYPES = {
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".mp4": "audio/mp4",
+    ".aac": "audio/aac",
+    ".flac": "audio/flac",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".webm": "audio/webm",
+}
 
 # ---------------------------------------------------------------------------
 # Request bodies
@@ -89,8 +107,9 @@ class RerunRequest(BaseModel):
 
 
 class SettingsRequest(BaseModel):
-    library_dir: str = ""
-    sheets_dir: str = ""
+    #: None means "leave as it is", while explicit "" resets to the default.
+    library_dir: str | None = None
+    sheets_dir: str | None = None
     #: None means "leave as it is", so saving settings from a client that does
     #: not know about these fields cannot wipe them.
     cookies_file: str | None = None
@@ -104,8 +123,50 @@ class SettingsRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+def _parse_iso(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _compute_audio_peaks(path: Path, bins: int) -> tuple[list[float], float]:
+    """Stream *path* blockwise and downsample max mono envelope to *bins*."""
+    with sf.SoundFile(str(path), "r") as handle:
+        total_frames = len(handle)
+        samplerate = handle.samplerate or 1
+        duration = total_frames / samplerate
+        if total_frames == 0:
+            return [0.0] * bins, 0.0
+
+        peaks = np.zeros(bins, dtype=np.float64)
+        offset = 0
+        for block in handle.blocks(blocksize=65536, dtype="float32", always_2d=True):
+            mono = np.abs(block).max(axis=1)
+            end_frame = offset + len(mono)
+            # Vectorised scatter-max across buckets covered by this chunk.
+            indices = (np.arange(offset, end_frame, dtype=np.int64) * bins) // total_frames
+            indices = np.clip(indices, 0, bins - 1)
+            np.maximum.at(peaks, indices, mono)
+            offset = end_frame
+
+    top = float(peaks.max()) if peaks.size else 0.0
+    if top > 1e-6:
+        peaks = peaks / top
+    return [round(float(value), 4) for value in peaks], round(float(duration), 3)
+
+
 def create_app() -> FastAPI:
-    app = FastAPI(title="VidiChord", version=__version__)
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        if getattr(application.state, "settings", None) is None:
+            application.state.settings = Settings.load()
+        yield
+
+    app = FastAPI(title="VidiChord", version=__version__, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_ALLOWED_ORIGINS,
@@ -113,11 +174,14 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    app.state.settings = Settings.load()
     app.state.jobs = JobManager()
 
     def settings() -> Settings:
-        return app.state.settings
+        loaded = getattr(app.state, "settings", None)
+        if loaded is None:
+            loaded = Settings.load()
+            app.state.settings = loaded
+        return loaded
 
     def jobs() -> JobManager:
         return app.state.jobs
@@ -166,7 +230,8 @@ def create_app() -> FastAPI:
 
         try:
             if request.url:
-                project = stage1_audio.prepare_from_youtube(request.url, settings())
+                clean_url = stage1_audio.validate_youtube_url(request.url)
+                project = stage1_audio.prepare_from_youtube(clean_url, settings())
             else:
                 project = stage1_audio.prepare_from_file(Path(request.path), settings())
         except Exception as error:
@@ -194,6 +259,60 @@ def create_app() -> FastAPI:
             "job": job.snapshot(),
         }
 
+    @app.post("/api/songs/upload", status_code=201)
+    def upload_song(
+        file: UploadFile = File(...),
+        language: str | None = Form(None),
+        review: bool = Form(False),
+        fusion: str | None = Form(None),
+        cleanup: str | None = Form(None),
+    ) -> dict:
+        """Create a project from an uploaded browser audio or video file."""
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="No file uploaded")
+        if file.size is not None and file.size == 0:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty")
+        if file.size is not None and file.size > _MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds 512 MB limit")
+
+        try:
+            fusion_cfg = FusionConfig.model_validate_json(fusion) if fusion else None
+            cleanup_cfg = CleanupConfig.model_validate_json(cleanup) if cleanup else None
+        except Exception as error:
+            raise HTTPException(status_code=400, detail=f"Invalid chord tuning parameters: {error}")
+
+        try:
+            file.file.seek(0)
+            project = stage1_audio.prepare_from_upload(file.filename, file.file, settings())
+        except Exception as error:
+            raise HTTPException(status_code=400, detail=str(error))
+        finally:
+            with suppress(Exception):
+                file.file.close()
+
+        manifest = project.read_manifest()
+        source = project.read_optional(SourceDoc)
+        params: dict[str, Any] = {}
+        if language is not None and language.strip():
+            params["language"] = language.strip()
+        if fusion_cfg is not None:
+            params["fusion"] = fusion_cfg
+        if cleanup_cfg is not None:
+            params["cleanup"] = cleanup_cfg
+
+        job = jobs().submit(
+            project.song_id,
+            stages_from(1, review),
+            make_context_builder(project, params),
+        )
+        return {
+            "song_id": project.song_id,
+            "title": manifest.title,
+            "artist": manifest.artist,
+            "duration": source.duration if source else 0.0,
+            "job": job.snapshot(),
+        }
+
     @app.get("/api/songs/{song_id}")
     def get_song(song_id: str) -> dict:
         project = open_project(song_id)
@@ -209,6 +328,12 @@ def create_app() -> FastAPI:
         import shutil
 
         project = open_project(song_id)
+        active = jobs().for_song(song_id)
+        if active is not None and not active.finished:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot delete this song while a job is still running for it.",
+            )
         shutil.rmtree(project.root, ignore_errors=True)
         return Response(status_code=204)
 
@@ -223,12 +348,34 @@ def create_app() -> FastAPI:
         """
         stages = project.read_manifest().stages
         sheet = stages.get("sheet")
-        if sheet is None or not sheet.updated_at:
+        sheet_time = _parse_iso(sheet.updated_at) if sheet else None
+        if sheet_time is None:
             return False
-        return any(
-            name in stages and stages[name].updated_at > sheet.updated_at
-            for name in ("lyrics", "chords")
+        for name in ("lyrics", "chords"):
+            stage_status = stages.get(name)
+            stage_time = _parse_iso(stage_status.updated_at) if stage_status else None
+            if stage_time is not None and stage_time > sheet_time:
+                return True
+        return False
+
+    def _monotonic_stage_now(manifest) -> str:
+        now = datetime.now(timezone.utc)
+        latest = max(
+            (dt for s in manifest.stages.values() if (dt := _parse_iso(s.updated_at)) is not None),
+            default=None,
         )
+        if latest is not None and now <= latest:
+            now = latest + timedelta(microseconds=1)
+        return now.isoformat(timespec="microseconds")
+
+    def _touch_edited_stage(project: SongProject, number: int) -> None:
+        manifest = project.read_manifest()
+        status = manifest.stage(number)
+        now = _monotonic_stage_now(manifest)
+        if status.state == StageState.PENDING:
+            status.mark(StageState.DONE, message="Edited manually")
+        status.updated_at = now
+        project.write_manifest(manifest)
 
     def _read_artifact(project: SongProject, model):
         document = project.read_optional(model)
@@ -261,6 +408,7 @@ def create_app() -> FastAPI:
         """
         project = open_project(song_id)
         project.write(document)
+        _touch_edited_stage(project, 2)
         if rebuild:
             _rebuild_sheet(project)
         return {"status": "ok"}
@@ -277,6 +425,7 @@ def create_app() -> FastAPI:
         """
         project = open_project(song_id)
         project.write(document)
+        _touch_edited_stage(project, 3)
         if rebuild:
             _rebuild_sheet(project)
         return {"status": "ok"}
@@ -291,6 +440,11 @@ def create_app() -> FastAPI:
         project = open_project(song_id)
         project.write(document)
         project.write_sheet_text(export.render_text(document))
+        manifest = project.read_manifest()
+        now = _monotonic_stage_now(manifest)
+        manifest.stage(4).mark(StageState.DONE, message="Edited manually")
+        manifest.stage(4).updated_at = now
+        project.write_manifest(manifest)
         return {"status": "ok"}
 
     @app.post("/api/songs/{song_id}/sync")
@@ -376,17 +530,16 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=404, detail="No such job")
 
         async def stream():
-            import json
-
             seen = -1
             while True:
-                job = await asyncio.to_thread(manager.wait_for_change, job_id, seen, 1.0)
-                if job is None:
+                result = await asyncio.to_thread(manager.wait_for_snapshot, job_id, seen, 1.0)
+                if result is None:
                     break
-                if job.version != seen:
-                    seen = job.version
-                    yield f"data: {json.dumps(job.snapshot())}\n\n"
-                if job.finished:
+                version, snapshot, finished = result
+                if version != seen:
+                    seen = version
+                    yield f"data: {json.dumps(snapshot)}\n\n"
+                if finished:
                     break
 
         return StreamingResponse(
@@ -404,6 +557,47 @@ def create_app() -> FastAPI:
         if not path.is_file():
             raise HTTPException(status_code=404, detail="No audio for this song")
         return _serve_media(path, request)
+
+    @app.get("/api/songs/{song_id}/peaks")
+    def get_peaks(song_id: str, bins: int = Query(160, ge=32, le=1000)) -> dict:
+        """Return a downsampled [0..1] amplitude envelope for the waveform UI."""
+        project = open_project(song_id)
+        path = project.audio_path
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="No audio for this song")
+
+        fingerprint = audio_fingerprint(path)
+        cache_path = project.root / "peaks.json"
+        if cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if (
+                    cached.get("fingerprint") == fingerprint
+                    and cached.get("bins") == bins
+                    and isinstance(cached.get("peaks"), list)
+                ):
+                    return {
+                        "bins": cached["bins"],
+                        "duration": cached.get("duration", 0.0),
+                        "peaks": cached["peaks"],
+                    }
+            except (OSError, ValueError):
+                pass
+
+        try:
+            peaks, duration = _compute_audio_peaks(path, bins)
+        except Exception as error:
+            raise HTTPException(status_code=500, detail=f"Could not read audio peaks: {error}")
+
+        payload = {
+            "fingerprint": fingerprint,
+            "bins": bins,
+            "duration": duration,
+            "peaks": peaks,
+        }
+        with suppress(OSError):
+            _atomic_write(cache_path, json.dumps(payload))
+        return {"bins": bins, "duration": duration, "peaks": peaks}
 
     @app.get("/api/songs/{song_id}/stems/{name}")
     def stream_stem(song_id: str, name: str, request: Request) -> Response:
@@ -440,18 +634,39 @@ def create_app() -> FastAPI:
         if not settings().is_inside_library(path):
             raise HTTPException(status_code=403, detail="Refusing to serve that path")
 
-        media_type = mimetypes.guess_type(str(path))[0] or "audio/wav"
+        media_type = (
+            _AUDIO_MIME_TYPES.get(path.suffix.lower())
+            or mimetypes.guess_type(str(path))[0]
+            or "audio/wav"
+        )
         size = path.stat().st_size
 
         header = request.headers.get("range")
         match = _RANGE.match(header) if header else None
         if not match:
             return FileResponse(path, media_type=media_type)
+        if size <= 0:
+            return Response(status_code=416, headers={"Content-Range": "bytes */0"})
 
-        start = int(match.group(1)) if match.group(1) else 0
-        end = int(match.group(2)) if match.group(2) else size - 1
-        start = max(0, min(start, size - 1))
-        end = max(start, min(end, size - 1))
+        raw_start, raw_end = match.group(1), match.group(2)
+        if not raw_start and not raw_end:
+            return FileResponse(path, media_type=media_type)
+        if not raw_start:
+            suffix = int(raw_end)
+            if suffix <= 0:
+                return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            start = max(0, size - suffix)
+            end = size - 1
+        else:
+            start = int(raw_start)
+            if raw_end:
+                end = int(raw_end)
+                if end < start:
+                    return Response(status_code=416, headers={"Content-Range": f"bytes */{size}"})
+            else:
+                end = size - 1
+            start = max(0, min(start, size - 1))
+            end = max(start, min(end, size - 1))
 
         def chunks() -> Iterator[bytes]:
             remaining = end - start + 1
@@ -544,15 +759,24 @@ def create_app() -> FastAPI:
     def put_config(request: SettingsRequest) -> dict:
         current = settings()
         data = request.model_dump()
-        for name in ("cookies_file", "cookies_browser", "stems_enabled", "stems_model"):
+        current_dict = current.to_dict()
+        for name in (
+            "library_dir",
+            "sheets_dir",
+            "cookies_file",
+            "cookies_browser",
+            "stems_enabled",
+            "stems_model",
+        ):
             if data.get(name) is None:
-                data[name] = current.to_dict()[name]
+                data[name] = current_dict[name]
         # Keep writing to wherever the current settings came from, so a test
         # or an alternate install never writes over the user's config file.
         updated = Settings.from_dict(data, path=current.path)
         # A songbook folder that cannot be used is said so here, in Settings,
         # rather than at the next export. One that does not exist yet is
         # simply made - that is what anyone typing a new folder wants.
+        created_sheets = bool(updated.sheets_dir is not None and not updated.sheets_dir.exists())
         if updated.sheets_dir is not None:
             if updated.sheets_dir.exists() and not updated.sheets_dir.is_dir():
                 raise HTTPException(
@@ -570,6 +794,9 @@ def create_app() -> FastAPI:
         try:
             updated.save()
         except OSError as error:
+            if created_sheets and updated.sheets_dir is not None:
+                with suppress(OSError):
+                    updated.sheets_dir.rmdir()
             # Nothing was changed. Say which of the two it was, in words.
             reason = error.strerror or str(error)
             if not updated.library_dir.is_dir():

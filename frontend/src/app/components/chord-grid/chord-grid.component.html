@@ -1,48 +1,133 @@
-<div class="grid-toolbar" *ngIf="chords">
-  <span class="meta">
-    <strong>{{ chords.bpm }}</strong> BPM &middot; {{ chords.time_signature }}/4
-    <ng-container *ngIf="chords.key"> &middot; {{ chords.key }}</ng-container>
-  </span>
-  <span
-    class="estimate-warning"
-    *ngIf="!chords.downbeats_tracked"
-    title="Bar lines were estimated from onset energy because downbeat tracking was unavailable. Install madmom for a tracked grid."
-    >bar lines estimated</span
-  >
-  <span class="spacer"></span>
-  <button type="button" class="btn btn-secondary" (click)="changeResolution(0.5)" title="Halve the beat resolution">
-    &#189;&times;
-  </button>
-  <button type="button" class="btn btn-secondary" (click)="changeResolution(2)" title="Double the beat resolution">
-    2&times;
-  </button>
-</div>
+@if (chords(); as doc) {
+  <div class="grid-toolbar">
+    <span class="meta">
+      <strong>{{ doc.bpm }}</strong> BPM
+      @if (displayKey()) {
+        <span>&middot; {{ displayKey() }}</span>
+      }
+    </span>
+
+    <label class="meter-label" title="Beats per bar">
+      <span>Meter</span>
+      <select name="timeSignature" [value]="doc.time_signature" (change)="changeMeter($event)" aria-label="Time signature">
+        @for (m of meterOptions; track m) {
+          <option [value]="m" [selected]="m === doc.time_signature">{{ m }}/{{ m === 6 ? '8' : '4' }}</option>
+        }
+      </select>
+    </label>
+
+    @if (!doc.downbeats_tracked) {
+      <span
+        class="estimate-warning"
+        title="Bar lines were estimated from onset energy because downbeat tracking was unavailable. Install madmom for a tracked grid."
+      >
+        bar lines estimated
+      </span>
+    }
+
+    <span class="spacer"></span>
+
+    @if (weakestBarIndex() !== null) {
+      <button
+        type="button"
+        class="btn btn-secondary weak-btn"
+        (click)="practiseWeakest()"
+        [title]="'Loop Bar ' + weakestBarIndex() + ' (lowest engine agreement or non-diatonic chord)'"
+      >
+        Practise Bar {{ weakestBarIndex() }}
+      </button>
+    }
+
+    @if (undoStack().length > 0) {
+      <button type="button" class="btn btn-secondary" (click)="undo()" title="Undo last chord edit">
+        Undo
+      </button>
+    }
+
+    <button type="button" class="btn btn-secondary" (click)="changeResolution(0.5)" title="Halve the beat resolution">
+      &#189;&times;
+    </button>
+    <button type="button" class="btn btn-secondary" (click)="changeResolution(2)" title="Double the beat resolution">
+      2&times;
+    </button>
+  </div>
+}
 
 <div class="grid">
-  <div
-    *ngFor="let bar of bars(); let i = index; trackBy: trackByBar"
-    class="bar"
-    [class.active]="i === activeBarIndex()"
-  >
-    <div class="bar-header">
-      <span class="bar-number" (click)="seek.emit(bar.start)" title="Click to seek">
-        Bar {{ bar.index }}
-      </span>
-      <span class="bar-time">{{ timestamp(bar.start) }}</span>
-    </div>
-    <div class="bar-beats">
-      <div
-        *ngFor="let beat of bar.beats; let p = index"
-        class="beat"
-        [class.silent]="beat.chord === 'N'"
-        [class.repeat]="isRepeat(bar, p)"
-        [title]="beat.sources | json"
-        contenteditable="true"
-        (keydown.enter)="$event.preventDefault(); $any($event.target).blur()"
-        (blur)="onChordEdit(bar, beat, $event)"
-      >{{ display(beat, isRepeat(bar, p)) }}</div>
-    </div>
-  </div>
+  @for (bar of bars(); track bar.index; let i = $index) {
+    <div
+      class="bar"
+      [class.active]="i === activeBarIndex()"
+      [class.looped]="isBarLooped(bar)"
+      [class.weak]="bar.index === weakestBarIndex()"
+    >
+      <div class="bar-header">
+        <button
+          type="button"
+          class="bar-number"
+          (click)="seek.emit(bar.start)"
+          title="Seek to Bar {{ bar.index === 0 ? 'Pickup' : bar.index }}"
+        >
+          {{ bar.index === 0 ? 'Pickup' : 'Bar ' + bar.index }}
+        </button>
 
-  <div *ngIf="bars().length === 0" class="empty">Chords will appear here...</div>
+        @if (isRareInBar(bar)) {
+          <span class="rare-pill" title="Contains chord outside detected key">! Rare</span>
+        }
+
+        <span class="bar-actions">
+          <button
+            type="button"
+            class="mini-btn"
+            [class.on]="isBarLooped(bar)"
+            (click)="toggleLoopForBar(bar)"
+            [title]="isBarLooped(bar) ? 'Stop looping this bar' : 'Loop this bar'"
+          >
+            {{ isBarLooped(bar) ? 'Stop' : 'Loop' }}
+          </button>
+          @if (bar.index > 1) {
+            <button
+              type="button"
+              class="mini-btn"
+              (click)="setBarOne(bar)"
+              title="Realign pickup so this bar becomes Bar 1"
+            >
+              =Bar 1
+            </button>
+          }
+          <span class="bar-time">{{ timestamp(bar.start) }}</span>
+        </span>
+      </div>
+
+      <div class="bar-beats">
+        @for (beat of bar.beats; track beat.index; let p = $index) {
+          <div class="beat-slot">
+            <div
+              class="beat"
+              [class.silent]="beat.chord === 'N'"
+              [class.repeat]="isRepeat(i, p)"
+              [class.now]="beat.index === activeBeatIndex()"
+              [class.conf-med]="confidenceOf(beat) === 'medium'"
+              [class.conf-low]="confidenceOf(beat) === 'low'"
+              [title]="beatTooltip(beat)"
+              contenteditable="true"
+              (keydown)="onChordKeydown($event)"
+              (blur)="onChordEdit(i, p, $event)"
+            >{{ beatLabel(beat, isRepeat(i, p)) }}</div>
+            <button
+              type="button"
+              class="beat-seek"
+              [class.now]="beat.index === activeBeatIndex()"
+              (click)="seek.emit(beat.start)"
+              [title]="'Seek to beat ' + beat.beat_in_bar + ' (' + timestamp(beat.start) + ')'"
+            >
+              {{ beat.beat_in_bar }}
+            </button>
+          </div>
+        }
+      </div>
+    </div>
+  } @empty {
+    <div class="empty">Chords will appear here…</div>
+  }
 </div>

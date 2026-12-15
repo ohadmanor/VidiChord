@@ -133,9 +133,7 @@ REM --- 3. version -----------------------------------------------------------
 call :step "Version"
 
 set "VERSION="
-for /f "usebackq tokens=2 delims==" %%V in (`findstr /b /c:"__version__" "backend\vidichord\__init__.py"`) do set "VERSION=%%V"
-set VERSION=%VERSION:"=%
-set VERSION=%VERSION: =%
+for /f "usebackq delims=" %%V in (`"%PY%" -c "from pathlib import Path; import re; m=re.search(r'^__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]', Path('backend/vidichord/__init__.py').read_text(encoding='utf-8'), re.M); print(m.group(1) if m else '')"`) do set "VERSION=%%V"
 if "%VERSION%"=="" goto no_version
 
 set "EXE_NAME=VidiChord-%VERSION%-win64.exe"
@@ -182,7 +180,7 @@ call :step "ffmpeg"
 if exist "backend\ffmpeg\ffmpeg.exe" if exist "backend\ffmpeg\ffprobe.exe" goto ffmpeg_ready
 echo Fetching ffmpeg so the release can bundle it.
 cd /d "%ROOT%\backend"
-"%PY%" -c "import pathlib,shutil;from vidichord.config import FFMPEG_DIR;from vidichord.pipeline.stage1_audio import ensure_ffmpeg;s=pathlib.Path(ensure_ffmpeg());FFMPEG_DIR.mkdir(parents=True,exist_ok=True);[shutil.copy2(s/n,FFMPEG_DIR/n) for n in ('ffmpeg.exe','ffprobe.exe') if s!=FFMPEG_DIR];print('ffmpeg ready in',FFMPEG_DIR)"
+"%PY%" -c "import pathlib,shutil;from vidichord.config import FFMPEG_DIR;from vidichord.pipeline.stage1_audio import ensure_ffmpeg;s=pathlib.Path(ensure_ffmpeg());FFMPEG_DIR.mkdir(parents=True,exist_ok=True);[shutil.copy2(p,FFMPEG_DIR/p.name) for p in s.iterdir() if p.is_file() and (p.name in ('ffmpeg.exe','ffprobe.exe') or p.suffix.lower()=='.dll') and s!=FFMPEG_DIR];print('ffmpeg ready in',FFMPEG_DIR)"
 cd /d "%ROOT%"
 if exist "backend\ffmpeg\ffmpeg.exe" goto ffmpeg_ready
 echo.
@@ -466,7 +464,7 @@ if errorlevel 1 (
 
 echo Installing madmom. This needs a C compiler and takes a minute.
 "%PY%" -m pip install --disable-pip-version-check --quiet setuptools wheel "cython>=3.0" "mido>=1.2.6"
-"%PY%" -m pip install --disable-pip-version-check --no-build-isolation --no-deps --force-reinstall "git+https://github.com/CPJKU/madmom.git"
+"%PY%" -m pip install --disable-pip-version-check --no-build-isolation --no-deps --force-reinstall "git+https://github.com/CPJKU/madmom.git@27f032e8947204902c675e5e341a3faf5dc86dae"
 if not errorlevel 1 "%PY%" -c "import madmom.features.downbeats"
 if errorlevel 1 (
     echo.

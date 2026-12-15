@@ -271,3 +271,69 @@ def test_an_ordinary_warning_still_comes_through():
     logger.warning("Falling back to generic extractor")
 
     assert seen == ["Warning: Falling back to generic extractor"]
+
+
+def test_validate_youtube_url_adds_https_to_schemeless_youtube_links():
+    assert (
+        stage1_audio.validate_youtube_url("youtu.be/Ls4giJ64hr8")
+        == "https://youtu.be/Ls4giJ64hr8"
+    )
+    assert (
+        stage1_audio.validate_youtube_url("youtube.com/watch?v=Ls4giJ64hr8")
+        == "https://youtube.com/watch?v=Ls4giJ64hr8"
+    )
+
+
+def test_probe_rejects_playlist_links(monkeypatch):
+    from vidichord.pipeline import ytdlp_update
+
+    class FakeYdl:
+        def __init__(self, _opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"_type": "playlist", "entries": []}
+
+    fake_ver = type("V", (), {"__version__": "2026.12.06"})
+    monkeypatch.setattr(
+        ytdlp_update, "load", lambda: type("M", (), {"YoutubeDL": FakeYdl, "version": fake_ver})
+    )
+
+    with pytest.raises(RuntimeError, match="playlist or channel"):
+        stage1_audio.probe("https://www.youtube.com/playlist?list=PL123")
+
+
+def test_download_passes_overwrites_true(monkeypatch, tmp_path):
+    from vidichord.pipeline import ytdlp_update
+
+    seen_opts = {}
+    out = tmp_path / "audio.wav"
+
+    class FakeYdl:
+        def __init__(self, opts):
+            seen_opts.update(opts)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def download(self, _urls):
+            out.write_bytes(b"RIFF")
+            return 0
+
+    monkeypatch.setattr(stage1_audio, "ensure_ffmpeg", lambda report=None: tmp_path)
+    fake_ver = type("V", (), {"__version__": "2026.12.06"})
+    monkeypatch.setattr(
+        ytdlp_update, "load", lambda: type("M", (), {"YoutubeDL": FakeYdl, "version": fake_ver})
+    )
+
+    stage1_audio.download("https://www.youtube.com/watch?v=abc", out)
+    assert seen_opts.get("overwrites") is True

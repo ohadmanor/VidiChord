@@ -126,3 +126,24 @@ class TestHebrewMatching:
     def test_niqqud_is_ignored(self):
         raw = words(("שָׁלוֹם", 0.0),)
         assert align(raw, keys("שלום")) == [0]
+
+    def test_short_hebrew_words_preserve_two_char_stem(self):
+        assert len(normalize_word("וי")) == 2
+        assert normalize_word("וי") == "וי"
+        assert len(normalize_word("ידי")) >= 2
+
+
+class TestLrcAndInterpolation:
+    def test_parse_lrc_supports_multi_timestamps_and_leading_interpolation(self):
+        from vidichord.lyrics import providers
+        from vidichord.pipeline import stage2_lyrics
+
+        parsed = providers.parse_lrc("[00:10.00][00:30.50]Repeated chorus\n[00:20.00]Verse")
+        assert parsed == [
+            (10.0, "Repeated chorus"),
+            (20.0, "Verse"),
+            (30.5, "Repeated chorus"),
+        ]
+
+        interpolated = stage2_lyrics._interpolate_missing([None, None, 6.0], fallback_end=10.0)
+        assert interpolated[0] < interpolated[1] < interpolated[2] == 6.0

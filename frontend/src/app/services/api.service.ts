@@ -48,18 +48,47 @@ export class ApiService {
     return '';
   }
 
-  private async request<T>(path: string, init?: RequestInit): Promise<T> {
+  private async request<T>(
+    path: string,
+    init?: RequestInit,
+    timeoutMs = 15000,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new DOMException('Request timed out', 'TimeoutError')), timeoutMs);
+    const externalSignal = init?.signal;
+    const forwardAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        clearTimeout(timer);
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
+
     let response: Response;
     try {
+      const isFormData = typeof FormData !== 'undefined' && init?.body instanceof FormData;
+      const defaultHeaders = init?.body && !isFormData ? { 'Content-Type': 'application/json' } : undefined;
       response = await fetch(`${this.baseUrl}${path}`, {
-        headers: init?.body ? { 'Content-Type': 'application/json' } : undefined,
         ...init,
+        headers: { ...defaultHeaders, ...(init?.headers as Record<string, string> | undefined) },
+        signal: controller.signal,
       });
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted && (err instanceof DOMException && err.name === 'TimeoutError' || controller.signal.reason instanceof DOMException && controller.signal.reason.name === 'TimeoutError')) {
+        throw new Error('The request took too long. Check VidiChord and try again.');
+      }
+      if (externalSignal?.aborted) {
+        throw err;
+      }
       // The browser's own words for this are "Failed to fetch".
       throw new Error(
         "Can't reach VidiChord - it may have been closed. Start it again, then try once more."
       );
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', forwardAbort);
     }
 
     if (!response.ok) {
@@ -129,7 +158,29 @@ export class ApiService {
     return this.request('/api/songs', {
       method: 'POST',
       body: JSON.stringify({ url, ...options }),
-    });
+    }, 300000);
+  }
+
+  /** Upload a local audio or video file and start the pipeline. */
+  uploadSong(
+    file: File,
+    options: {
+      language?: string | null;
+      fusion?: FusionConfig;
+      cleanup?: CleanupConfig;
+      review?: boolean;
+    } = {}
+  ): Promise<{ song_id: string; title?: string; artist?: string; duration?: number; job: Job }> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    if (options.language) form.append('language', options.language);
+    form.append('review', String(Boolean(options.review)));
+    if (options.fusion) form.append('fusion', JSON.stringify(options.fusion));
+    if (options.cleanup) form.append('cleanup', JSON.stringify(options.cleanup));
+    return this.request('/api/songs/upload', {
+      method: 'POST',
+      body: form,
+    }, 180000);
   }
 
   // --- artifacts -----------------------------------------------------------
@@ -321,7 +372,13 @@ export class ApiService {
         });
     };
 
-    source.onmessage = (event) => deliver(JSON.parse(event.data) as Job);
+    source.onmessage = (event) => {
+      try {
+        deliver(JSON.parse(event.data) as Job);
+      } catch {
+        // Ignore malformed or keep-alive frames; next event or poll catches up.
+      }
+    };
     // The server closes the stream after the final event, which deliver() has
     // already handled. Any other error - a dropped connection, a restarted
     // backend - hands over to polling.
@@ -341,6 +398,17 @@ export class ApiService {
 
   audioUrl(songId: string): string {
     return `${this.baseUrl}/api/songs/${encodeURIComponent(songId)}/audio`;
+  }
+
+  getPeaks(
+    songId: string,
+    bins = 160,
+    signal?: AbortSignal
+  ): Promise<{ bins: number; duration: number; peaks: number[] }> {
+    return this.request(
+      `/api/songs/${encodeURIComponent(songId)}/peaks?bins=${bins}`,
+      { signal }
+    );
   }
 
   /** One separated part. The server decides the file, so the format is its business. */

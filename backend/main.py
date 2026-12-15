@@ -24,14 +24,11 @@ def _configure_console() -> None:
 
 
 def _configure_hf() -> None:
-    """Quiet huggingface_hub's symlink warning before it imports.
-
-    Model downloads land in the HF cache, which symlinks blobs into snapshot
-    directories. Windows only allows that under Developer Mode or as admin, so
-    the cache falls back to copying. That costs disk but works, and the warning
-    only alarms users. Set the variable yourself to keep the warning.
-    """
+    """Quiet huggingface_hub's symlink warning and avoid OpenMP duplicate-lib aborts."""
     os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+    # torch and ctranslate2 each ship libiomp5md.dll on Windows; setting this
+    # before either is imported prevents OMP Error #15 regardless of import order.
+    os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 
 def _configure_path() -> None:

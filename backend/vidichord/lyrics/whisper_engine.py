@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -172,30 +173,35 @@ def _collect_segments(
     return segments
 
 
+_SHARED_MODELS: dict[str, Any] = {}
+_SHARED_LOCK = threading.Lock()
+
+
 class WhisperEngine:
     """Loads faster-whisper models on demand and keeps the last one warm."""
 
     def __init__(self, model_override: str | None = None) -> None:
         #: Forces a specific model regardless of detected language.
         self.model_override = model_override or _MODEL_ENV
-        self._models: dict[str, Any] = {}
+        self._models = _SHARED_MODELS
 
     def _load(self, name: str):
-        model = self._models.get(name)
-        if model is not None:
+        with _SHARED_LOCK:
+            model = self._models.get(name)
+            if model is not None:
+                return model
+
+            from faster_whisper import WhisperModel
+
+            model = WhisperModel(
+                name, device=_DEVICE, compute_type=_COMPUTE_TYPE, cpu_threads=_CPU_THREADS
+            )
+            # Keep the detector plus at most one large model resident.
+            for cached in list(self._models):
+                if cached != DETECTION_MODEL:
+                    del self._models[cached]
+            self._models[name] = model
             return model
-
-        from faster_whisper import WhisperModel
-
-        model = WhisperModel(
-            name, device=_DEVICE, compute_type=_COMPUTE_TYPE, cpu_threads=_CPU_THREADS
-        )
-        # Keep the detector plus at most one large model resident.
-        for cached in list(self._models):
-            if cached != DETECTION_MODEL:
-                del self._models[cached]
-        self._models[name] = model
-        return model
 
     def detect_language(self, audio_path: str) -> str:
         """Identify the sung language by sampling across the track.

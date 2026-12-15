@@ -137,6 +137,8 @@ hiddenimports = [
     "uvicorn.protocols.http.auto",
     "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan.on",
+    "python_multipart",
+    "multipart",
     "ctranslate2",
     "soundfile",
     "soxr",
