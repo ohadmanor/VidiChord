@@ -56,6 +56,31 @@ scipy>=1.17
 # about 80 MB, downloads on the first separation, the way Whisper's do.
 demucs>=4.1
 
+# --- beat tracking and chords on that PyTorch ---
+# Beat This! finds the beats and bar lines. Its network is vendored in
+# vidichord/vendor/beat_this rather than installed - the beat-this package
+# declares torchaudio, which has no release for the PyTorch Demucs pulls in -
+# so only what the network imports is listed. Its checkpoint (about 78 MB)
+# downloads on first use, like Demucs' model.
+einops>=0.8
+rotary-embedding-torch>=0.9
+# lv-chordia is the large-vocabulary chord engine (sevenths, sus, inversions),
+# MIT, with its weights (about 29 MB) inside the wheel. h5py, pydub and
+# pretty-midi come with it: its package imports them, though inference never
+# uses them.
+lv-chordia>=1.1
+
+# --- Intel GPU (OpenVINO) ---
+# Runs Demucs's network on the integrated graphics of an Intel laptop (Core
+# Ultra, Iris Xe) or an Arc card: on a Core Ultra 7 265U it separated a song
+# 3-5x faster than torch on the CPU. Used automatically when it finds such a
+# GPU and there is no CUDA one; without either, separation stays on torch.
+# The model is exported from Demucs's own on first use, so nothing extra is
+# downloaded. openvino-genai adds Whisper on the same GPU, opt-in with
+# VIDICHORD_WHISPER_BACKEND=openvino. About 270 MB installed, all wheels.
+openvino>=2026.5
+openvino-genai>=2026.5
+
 # --- development ---
 # Not needed to run the app, but needed to release it: the release build runs
 # the suite as step 4 and refuses to build from a red one, so a venv without

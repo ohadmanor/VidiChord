@@ -19,6 +19,7 @@ Written for PyInstaller 6.x. It deliberately avoids the ``cipher`` and
 """
 
 import re
+import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import (
@@ -45,11 +46,12 @@ if not (FRONTEND_DIST / "index.html").is_file():
         "Run devops/scripts/build_release.bat, or `npm run build` in frontend/."
     )
 
-if not (ESSENTIA_DIR / "bin" / "streaming_extractor_music.exe").is_file():
-    raise SystemExit(
-        f"The Essentia binaries are missing from {ESSENTIA_DIR}.\n"
-        "One of the three chord engines lives there; the build needs them."
-    )
+# Essentia no longer runs unless VIDICHORD_ESSENTIA=1 (lv-chordia and BTC made
+# it redundant), so its binaries are bundled when present and skipped when not.
+# Deleting vidichord/vendor/essentia leaves its AGPL binaries out of the exe.
+BUNDLE_ESSENTIA = (ESSENTIA_DIR / "bin" / "streaming_extractor_music.exe").is_file()
+if not BUNDLE_ESSENTIA:
+    print(f"*** Building WITHOUT Essentia: no binaries in {ESSENTIA_DIR}.")
 
 
 # --- version ---------------------------------------------------------------
@@ -112,10 +114,11 @@ datas = [
     # The server serves this directory; config.frontend_dir() looks for it
     # under sys._MEIPASS first.
     (str(FRONTEND_DIST), "frontend/dist/frontend/browser"),
+]
+if BUNDLE_ESSENTIA:
     # config.ESSENTIA_BIN resolves relative to the package directory, so this
     # has to land beside the (frozen) vidichord package, DLLs included.
-    (str(ESSENTIA_DIR), "vidichord/vendor/essentia"),
-]
+    datas.append((str(ESSENTIA_DIR), "vidichord/vendor/essentia"))
 
 # ffmpeg is normally downloaded on first use, but in a onefile build the
 # download target lives inside the temporary extraction directory and is thrown
@@ -213,8 +216,8 @@ for package in ("ctranslate2", "onnxruntime", "av"):
     except Exception as error:
         print(f"*** Note: no dynamic libraries collected for {package}: {error}")
 
-# madmom is optional: it supplies downbeat tracking and the third chord engine,
-# and needs Python <= 3.12 plus a C compiler. Without it the app still runs, so
+# madmom is optional: it supplies the beat grid's DBN decoder and one of the
+# four chord engines, and needs Python <= 3.12 plus a C compiler. Without it the app still runs, so
 # the build must not require it - but when it is installed its neural network
 # models have to come along or every engine call fails at runtime.
 try:
@@ -222,9 +225,9 @@ try:
 
     hiddenimports += collect_submodules("madmom")
     datas += collect_data_files("madmom")
-    print(f"*** Bundling madmom {madmom.__version__} (three chord engines).")
+    print(f"*** Bundling madmom {madmom.__version__} (beat decoder, fourth chord engine).")
 except Exception:
-    print("*** Building WITHOUT madmom: bar lines estimated, two chord engines.")
+    print("*** Building WITHOUT madmom: beats from Beat This! peaks, three chord engines.")
 
 # Stem separation is part of the app: Demucs, and the PyTorch it runs on. It is
 # imported lazily, inside the function that separates, which PyInstaller's
@@ -251,6 +254,63 @@ except ImportError as error:
 hiddenimports += collect_submodules("demucs")
 datas += collect_data_files("demucs")
 print(f"*** Bundling Demucs {demucs.__version__} on torch {torch.__version__} (stem separation).")
+
+# Beat This! tracks the beats on that same PyTorch. Its network is vendored in
+# vidichord.vendor.beat_this, which the vidichord submodules above already
+# cover; what it imports is named here because the import sits inside the
+# function that loads it. Its checkpoint downloads on first use, as Demucs'
+# model does.
+hiddenimports += ["einops", "rotary_embedding_torch"]
+
+# lv-chordia is the large-vocabulary chord engine. Its chord dictionaries are
+# package data, read with importlib.resources, and its weights are installed
+# outside the package (<prefix>/share/lv-chordia/cache_data), so both are named
+# here; chordia_engine looks for the weights under "lv_chordia_weights". It is
+# optional like madmom: without it the fusion runs on the other engines.
+try:
+    import lv_chordia  # noqa: F401
+
+    _chordia_weights = Path(sys.prefix) / "share" / "lv-chordia" / "cache_data"
+    if not any(_chordia_weights.glob("*.sdict")):
+        raise ImportError(f"no weights in {_chordia_weights}")
+    hiddenimports += collect_submodules("lv_chordia")
+    datas += collect_data_files("lv_chordia")
+    datas.append((str(_chordia_weights), "lv_chordia_weights"))
+    print("*** Bundling lv-chordia (large-vocabulary chords).")
+except ImportError as error:
+    print(f"*** Building WITHOUT lv-chordia ({error}): no sevenths or inversions from it.")
+
+# OpenVINO runs transcription and separation on an Intel GPU when asked to
+# (VIDICHORD_WHISPER_BACKEND / VIDICHORD_DEMUCS_BACKEND=openvino). No PyInstaller
+# hook exists for it, so its runtime is collected here, keeping the package's
+# own layout (openvino/libs), where it looks for its device plugins. Left out:
+# the NPU compiler (96 MB; neither model runs on this NPU) and the model
+# converters the app never uses - only the IR reader and the PyTorch converter
+# (the Demucs export) stay. The CPU plugin stays too: OpenVINO GenAI runs
+# Whisper's tokenizer on it. Optional: without it both stages run as before.
+_OPENVINO_SKIP = (
+    "openvino_intel_npu_", "openvino_onnx_frontend", "openvino_tensorflow",
+    "openvino_paddle_frontend", "openvino_gguf_frontend", "openvino_jax_frontend",
+)
+_OPENVINO_SKIP_MODULES = (
+    "openvino.frontend.tensorflow", "openvino.frontend.paddle",
+    "openvino.frontend.jax", "openvino.frontend.onnx",
+)
+try:
+    import openvino  # noqa: F401
+    import openvino_genai  # noqa: F401
+    import openvino_tokenizers  # noqa: F401
+
+    for package in ("openvino", "openvino_genai", "openvino_tokenizers"):
+        hiddenimports += collect_submodules(
+            package, filter=lambda name: not name.startswith(_OPENVINO_SKIP_MODULES))
+        binaries += [entry for entry in collect_dynamic_libs(package)
+                     if not Path(entry[0]).name.startswith(_OPENVINO_SKIP)]
+        datas += collect_data_files(
+            package, excludes=["**/*.dll", "**/*.lib", "**/*.pyi", "include/**", "cmake/**"])
+    print("*** Bundling OpenVINO (Intel GPU transcription and separation).")
+except ImportError as error:
+    print(f"*** Building WITHOUT OpenVINO ({error}): no Intel GPU backend.")
 
 a = Analysis(
     [str(BACKEND_DIR / "main.py")],

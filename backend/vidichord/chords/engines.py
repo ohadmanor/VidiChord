@@ -428,10 +428,9 @@ _MIN_PARALLEL_SECONDS = 120.0
 
 
 def _chord_workers() -> int:
-    from ..config import PROCESS_POOLS_OK, int_env
+    from ..config import int_env
 
-    default = min(4, max(1, (os.cpu_count() or 4) // 4)) if PROCESS_POOLS_OK else 1
-    return int_env("VIDICHORD_CHORD_WORKERS", default)
+    return int_env("VIDICHORD_CHORD_WORKERS", min(4, max(1, (os.cpu_count() or 4) // 4)))
 
 
 def _madmom_chunk(
@@ -502,18 +501,38 @@ def _coalesce(
     return merged
 
 
-def map_madmom_to_beats(
-    segments: list[tuple[float, float, str]], intervals: list[tuple[float, float]]
+def map_segments_to_beats(
+    segments: list[tuple[float, float, str]],
+    intervals: list[tuple[float, float]],
+    parse=parse_madmom_label,
 ) -> list[str]:
-    """Assign each beat the madmom segment it overlaps most."""
+    """Assign each beat the segment it overlaps most, parsed into our spelling.
+
+    Engines report back-to-back segments, so in time order one pass walks
+    both lists together instead of testing every segment against every beat.
+    """
+    segments = sorted(segments)
     out: list[str] = []
+    first = 0
     for start, end in intervals:
+        while first < len(segments) and segments[first][1] <= start:
+            first += 1
         best_label = NO_CHORD
         best_overlap = 0.0
-        for seg_start, seg_end, label in segments:
+        index = first
+        while index < len(segments) and segments[index][0] < end:
+            seg_start, seg_end, label = segments[index]
             overlap = min(end, seg_end) - max(start, seg_start)
             if overlap > best_overlap:
                 best_overlap = overlap
                 best_label = label
-        out.append(parse_madmom_label(best_label))
+            index += 1
+        out.append(parse(best_label))
     return out
+
+
+def map_madmom_to_beats(
+    segments: list[tuple[float, float, str]], intervals: list[tuple[float, float]]
+) -> list[str]:
+    """Assign each beat the madmom segment it overlaps most."""
+    return map_segments_to_beats(segments, intervals, parse_madmom_label)

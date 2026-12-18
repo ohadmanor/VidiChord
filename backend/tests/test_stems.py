@@ -142,6 +142,22 @@ class TestAvailability:
         assert "import demucs.api" in spec and "SystemExit" in spec
 
 
+class TestOverlap:
+    def test_the_default_is_used_when_nothing_is_set(self, monkeypatch):
+        monkeypatch.delenv("VIDICHORD_DEMUCS_OVERLAP", raising=False)
+        assert demucs_engine._overlap() == demucs_engine.DEFAULT_OVERLAP
+
+    def test_the_environment_overrides_it(self, monkeypatch):
+        monkeypatch.setenv("VIDICHORD_DEMUCS_OVERLAP", "0.25")
+        assert demucs_engine._overlap() == 0.25
+
+    @pytest.mark.parametrize("value", ["a quarter", "1", "-0.1", "1.5"])
+    def test_an_unusable_value_falls_back_to_the_default(self, monkeypatch, value):
+        """Demucs needs 0 <= overlap < 1: at 1 its window stride would be zero."""
+        monkeypatch.setenv("VIDICHORD_DEMUCS_OVERLAP", value)
+        assert demucs_engine._overlap() == demucs_engine.DEFAULT_OVERLAP
+
+
 # ---------------------------------------------------------------------------
 # Stage 5
 # ---------------------------------------------------------------------------

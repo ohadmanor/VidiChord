@@ -89,6 +89,9 @@ class Job:
     def running_step(self) -> dict | None:
         return next((step for step in self.steps if step["state"] == "running"), None)
 
+    def step(self, stage: int) -> dict | None:
+        return next((step for step in self.steps if step["stage"] == stage), None)
+
     def with_step(self, stage: int, **fields) -> tuple[dict, ...]:
         """``steps`` with one stage's record replaced by an updated copy."""
         return tuple(
@@ -227,16 +230,24 @@ class JobManager:
         """Stage ``which``'s record, and any job fields with it, as one version."""
         # The condition wraps an RLock, so _update may take it again inside.
         with self._condition:
-            self._update(job, steps=job.with_step(which, **step), **changes)
+            steps = job.with_step(which, **step)
+            changes.setdefault("percent", _overall_percent(steps))
+            self._update(job, steps=steps, **changes)
 
-    def _run(self, job: Job, build_context) -> None:
+    def _reporter(self, job: Job, stage_of: Callable[[], int]):
+        """A progress callback whose messages land on stage ``stage_of()``.
+
+        Each thread running a stage reports through its own callback, so two
+        stages running at once each keep their own message and percent.
+        """
+
         def report(message: str, percent: float | None) -> None:
             # Under the lock: stage 3 reports from its engine threads too.
             with self._condition:
                 text = message.strip()
                 changes: dict = {"message": text}
-                step = job.running_step()
-                if step is not None:
+                step = job.step(stage_of())
+                if step is not None and step["state"] == "running":
                     fields: dict = {"message": text}
                     if percent is not None:
                         # Never backwards within a stage: a retried download,
@@ -246,12 +257,51 @@ class JobManager:
                         percent = max(step["percent"] or 0.0, min(100.0, float(percent)))
                         fields["percent"] = percent
                     changes["steps"] = job.with_step(step["stage"], **fields)
-                if percent is not None:
-                    changes["percent"] = self._overall_percent(job, percent)
+                    if percent is not None:
+                        changes["percent"] = _overall_percent(changes["steps"])
                 self._update(job, **changes)
 
+        return report
+
+    def _run_step(self, job: Job, number: int, context: StageContext) -> tuple[str, Exception | None]:
+        """Run one stage and record its step. ``(outcome, exception)``.
+
+        The outcome is the step's final state: done, skipped, failed or
+        needs_input. What that means for the job as a whole is the caller's
+        decision, because a stage running alongside another must not end the
+        run while the other is still going.
+        """
+        context.skipped = ""
+        self._set_step(job, number, {"state": "running", "started": time.monotonic()})
         try:
-            context = build_context(report)
+            run_stage(number, context)
+        except NeedsUserInput as pause:
+            self._set_step(job, number, {
+                "state": "needs_input", "message": str(pause), "ended": time.monotonic(),
+            })
+            return "needs_input", pause
+        except Exception as error:
+            traceback.print_exc()
+            self._set_step(job, number, {
+                "state": "failed", "message": str(error), "ended": time.monotonic(),
+            })
+            return "failed", error
+        # A finished step keeps its last message: that is its result line.
+        skipped = getattr(context, "skipped", "")
+        ended = {
+            "state": "skipped" if skipped else "done",
+            "percent": 100.0,
+            "ended": time.monotonic(),
+        }
+        if skipped:
+            ended["message"] = skipped
+        self._set_step(job, number, ended)
+        return ended["state"], None
+
+    def _run(self, job: Job, build_context) -> None:
+        current = {"stage": 0}
+        try:
+            context = build_context(self._reporter(job, lambda: current["stage"]))
         except Exception as error:
             traceback.print_exc()
             # Every step stays pending; the app pins the error on the first.
@@ -259,53 +309,109 @@ class JobManager:
             return
 
         self._update(job, state="running")
-        for number in job.stages:
-            context.skipped = ""
-            self._set_step(
-                job, number, {"state": "running", "started": time.monotonic()},
-                stage=number, message=f"Stage {number}: {STAGE_LABELS[number]}",
-            )
-            try:
-                run_stage(number, context)
-            except NeedsUserInput as pause:
-                ended = {"state": "needs_input", "message": str(pause), "ended": time.monotonic()}
-                self._set_step(
-                    job, number, ended,
-                    state="needs_input", message=str(pause), options=pause.options,
-                )
-                return
-            except Exception as error:
-                traceback.print_exc()
-                self._set_step(
-                    job, number,
-                    {"state": "failed", "message": str(error), "ended": time.monotonic()},
-                    state="failed", error=str(error),
-                )
-                return
-            # A finished step keeps its last message: that is its result line.
-            skipped = getattr(context, "skipped", "")
-            ended = {
-                "state": "skipped" if skipped else "done",
-                "percent": 100.0,
-                "ended": time.monotonic(),
-            }
-            if skipped:
-                ended["message"] = skipped
-            self._set_step(job, number, ended)
+
+        # Chords need only the audio, so they can run on their own thread while
+        # separation and transcription - minutes of work they do not read -
+        # run on this one. See chords_start().
+        start = chords_start(job.stages)
+        chords: _Background | None = None
+
+        def start_chords() -> _Background:
+            chords_context = build_context(self._reporter(job, lambda: 3))
+            return _Background(lambda: self._run_step(job, 3, chords_context))
+
+        try:
+            if start == -1:
+                chords = start_chords()
+            for index, number in enumerate(job.stages):
+                current["stage"] = number
+                self._update(job, stage=number, message=f"Stage {number}: {STAGE_LABELS[number]}")
+                if number == 3 and chords is not None:
+                    outcome, problem = chords.result()
+                else:
+                    outcome, problem = self._run_step(job, number, context)
+
+                if outcome in ("needs_input", "failed") and chords is not None:
+                    # Not finished while chords still write to the song's
+                    # folder: a finished job lets a new run on the same song
+                    # start, and the two would write over each other.
+                    chords.result()
+                if outcome == "needs_input":
+                    self._update(
+                        job, state="needs_input", message=str(problem),
+                        options=getattr(problem, "options", []),
+                    )
+                    return
+                if outcome == "failed":
+                    self._update(job, state="failed", error=str(problem))
+                    return
+                if index == start:
+                    chords = start_chords()
+        finally:
+            if chords is not None:
+                chords.result()
 
         self._update(job, state="done", percent=100.0, message="Complete.")
 
-    @staticmethod
-    def _overall_percent(job: Job, stage_percent: float) -> float:
-        """Map progress within a stage onto progress through the whole run."""
-        if not job.stages:
-            return stage_percent
-        try:
-            position = job.stages.index(job.stage)
-        except ValueError:
-            position = 0
-        span = 100.0 / len(job.stages)
-        return min(100.0, position * span + (stage_percent / 100.0) * span)
+
+class _Background:
+    """A stage running on a thread of its own, joined for its outcome."""
+
+    def __init__(self, work: Callable[[], tuple[str, Exception | None]]) -> None:
+        self._outcome: tuple[str, Exception | None] = ("failed", RuntimeError("did not run"))
+
+        def run() -> None:
+            try:
+                self._outcome = work()
+            except Exception as error:  # pragma: no cover - _run_step catches
+                traceback.print_exc()
+                self._outcome = ("failed", error)
+
+        self._thread = threading.Thread(target=run, daemon=True, name="vidichord-chords")
+        self._thread.start()
+
+    def result(self) -> tuple[str, Exception | None]:
+        self._thread.join()
+        return self._outcome
+
+
+def chords_start(stages: tuple[int, ...]) -> int | None:
+    """Where in ``stages`` chord extraction can start early, if it can.
+
+    Returns the index of the stage after which to start stage 3 on its own
+    thread (-1: at once), or None to run it in its place. Early is worth it
+    when separation or transcription would otherwise come first, and possible
+    while stage 3 reads only what stage 1 wrote - which is always, unless the
+    bass stem is opted into (stage3_chords.reads_stems).
+    """
+    if 3 not in stages:
+        return None
+    before = stages[: stages.index(3)]
+    if not any(number in (2, 5) for number in before):
+        return None
+    if 5 in before:
+        from .pipeline import stage3_chords
+
+        if stage3_chords.reads_stems():
+            return None
+    return before.index(1) if 1 in before else -1
+
+
+def _overall_percent(steps: tuple[dict, ...]) -> float:
+    """Progress through the whole run: each step's share, finished or partial.
+
+    Worked out from the steps rather than from "the current stage", because
+    two stages can be running at once.
+    """
+    if not steps:
+        return 0.0
+    total = 0.0
+    for step in steps:
+        if step["state"] in ("done", "skipped"):
+            total += 100.0
+        elif step["state"] == "running":
+            total += step["percent"] or 0.0
+    return min(100.0, total / len(steps))
 
 
 def stage_states(manifest) -> dict[str, str]:

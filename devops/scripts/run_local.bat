@@ -167,8 +167,8 @@ REM --- shared -----------------------------------------------------------------
 REM Create backend\.venv and install everything into it. Idempotent: an
 REM existing environment is reused, and --reinstall discards it first.
 REM
-REM Prefers Python 3.12, then 3.11: madmom - which supplies downbeat tracking
-REM and one of the three chord engines - cannot be built on 3.13 or newer. The
+REM Prefers Python 3.12, then 3.11: madmom - which supplies the beat grid's
+REM decoder and one of the four chord engines - cannot be built on 3.13 or newer. The
 REM app runs without it, in a reduced mode. See README.md.
 if "%REINSTALL%"=="1" if exist "%ROOT%\backend\.venv" (
     echo Discarding the existing backend\.venv.
@@ -243,13 +243,13 @@ if errorlevel 1 (
     echo Build Tools are missing. Install them with:
     echo   winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools"
     echo.
-    echo VidiChord still runs: bar lines are estimated rather than tracked,
-    echo and chords are fused from two engines instead of three.
+    echo VidiChord still runs: beats come from the Beat This network's raw peaks,
+    echo and chords are fused from three engines instead of four.
     goto madmom_done
 )
 
 :madmom_ready
-echo madmom is available: downbeat tracking and all three chord engines.
+echo madmom is available: the beat grid's decoder and all four chord engines.
 :madmom_done
 
 REM Demucs comes in with requirements.txt, and PyTorch with it - about 650 MB,

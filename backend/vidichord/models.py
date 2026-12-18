@@ -148,6 +148,11 @@ class Word(Artifact):
     start: float
     end: float
     offset: int = -1
+    #: How ``start`` was found, for lyric words: "heard" (Whisper transcribed
+    #: it), "lrc" (LRClib's synced lyrics), "aligned" (forced alignment of
+    #: the known word) or "estimated" (shared out by length). Empty on raw
+    #: transcript words and on documents written before it existed.
+    timing: str = ""
 
 
 class LyricLine(Artifact):

@@ -164,7 +164,7 @@ def test_a_failed_step_carries_the_error(monkeypatch):
     monkeypatch.setattr(jobs, "run_stage", run_stage)
     manager = JobManager()
 
-    snapshot = _finish(manager, manager.submit("song", (1, 2, 3), _context))
+    snapshot = _finish(manager, manager.submit("song", (1, 2, 4), _context))
 
     assert _states(snapshot) == ["done", "failed", "pending"]
     assert snapshot["steps"][1]["message"] == "no network"
@@ -179,7 +179,7 @@ def test_a_step_waiting_for_an_answer_says_what_it_asks(monkeypatch):
     monkeypatch.setattr(jobs, "run_stage", run_stage)
     manager = JobManager()
 
-    snapshot = _finish(manager, manager.submit("song", (1, 2, 3), _context))
+    snapshot = _finish(manager, manager.submit("song", (1, 2, 4), _context))
 
     assert snapshot["state"] == "needs_input"
     assert _states(snapshot) == ["done", "needs_input", "pending"]
@@ -222,3 +222,104 @@ def test_wait_for_snapshot_delivers_final_snapshot_on_completion(monkeypatch):
     assert updates[-1]["state"] == "done"
     assert finished is True
     assert manager.wait_for_snapshot("missing", -1, timeout=0.05) is None
+
+
+# -- chords alongside separation and transcription ----------------------------
+#
+# Stage 3 reads only the audio stage 1 wrote, so it runs on its own thread
+# while stages 5 and 2 - minutes of Demucs and Whisper - run on the job's.
+
+from vidichord.jobs import chords_start
+
+
+def test_chords_start_once_the_audio_is_there():
+    assert chords_start((1, 5, 2, 3, 4)) == 0
+    # Without stage 1 in the run, the audio is already on disk.
+    assert chords_start((5, 2, 3, 4)) == -1
+    assert chords_start((2, 3, 4)) == -1
+
+
+def test_chords_run_in_place_when_nothing_slow_comes_first():
+    assert chords_start((3, 4)) is None
+    assert chords_start((1, 3, 4)) is None
+    assert chords_start((1, 2, 4)) is None
+
+
+def test_chords_wait_for_the_stems_when_they_read_one(monkeypatch):
+    monkeypatch.setenv("VIDICHORD_CHORDS_USE_BASS_STEM", "1")
+    assert chords_start((1, 5, 2, 3, 4)) is None
+    # No separation in this run: nothing to wait for.
+    assert chords_start((2, 3, 4)) == -1
+
+
+def test_chords_run_while_stems_and_lyrics_do(monkeypatch):
+    chords_running, chords_may_finish = threading.Event(), threading.Event()
+    order = []
+
+    def run_stage(number, context):
+        if number == 3:
+            chords_running.set()
+            assert chords_may_finish.wait(5)
+        elif number == 5:
+            # Separation cannot finish until chords have started beside it.
+            assert chords_running.wait(5)
+        elif number == 2:
+            chords_may_finish.set()
+        order.append(number)
+        context.report(f"result of {number}.", 100.0)
+
+    monkeypatch.setattr(jobs, "run_stage", run_stage)
+    manager = JobManager()
+
+    snapshot = _finish(manager, manager.submit("song", (1, 5, 2, 3, 4), _context))
+
+    assert snapshot["state"] == "done"
+    assert _states(snapshot) == ["done"] * 5
+    # Each step kept its own result line, though two ran at once.
+    assert [step["message"] for step in snapshot["steps"]] == [
+        f"result of {n}." for n in (1, 5, 2, 3, 4)
+    ]
+    # The sheet still comes last: it needs both lyrics and chords.
+    assert order[-1] == 4
+
+
+def test_a_question_waits_for_chords_to_finish(monkeypatch):
+    """A paused run is a finished one, and a new run may then start on the
+    song: chords must not still be writing to its folder by then."""
+    finished_chords = threading.Event()
+
+    def run_stage(number, context):
+        if number == 3:
+            threading.Event().wait(0.2)
+            finished_chords.set()
+        if number == 2:
+            raise NeedsUserInput("No lyrics found.", ["ai", "manual"])
+
+    monkeypatch.setattr(jobs, "run_stage", run_stage)
+    manager = JobManager()
+    job = manager.submit("song", (1, 2, 3, 4), _context)
+
+    snapshot = _finish(manager, job)
+
+    assert snapshot["state"] == "needs_input"
+    assert finished_chords.is_set()
+    # The chords are ready while the user picks the lyrics.
+    assert _states(snapshot) == ["done", "needs_input", "done", "pending"]
+    assert snapshot["options"] == ["ai", "manual"]
+
+
+def test_failed_chords_end_the_run_where_chords_would_have_run(monkeypatch):
+    def run_stage(number, context):
+        if number == 3:
+            raise RuntimeError("no beats found")
+        context.report(f"result of {number}.", 100.0)
+
+    monkeypatch.setattr(jobs, "run_stage", run_stage)
+    manager = JobManager()
+
+    snapshot = _finish(manager, manager.submit("song", (1, 5, 2, 3, 4), _context))
+
+    # Separation and lyrics still finished - their work is kept.
+    assert _states(snapshot) == ["done", "done", "done", "failed", "pending"]
+    assert snapshot["state"] == "failed"
+    assert snapshot["error"] == "no beats found"

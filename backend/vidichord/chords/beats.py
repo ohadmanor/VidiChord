@@ -1,5 +1,9 @@
 """Beat and downbeat tracking - the metrical grid every chord hangs off.
 
+Beat This! (see ``beat_this_engine``) predicts beats and downbeats; madmom's
+DBN, when installed, turns them into a steady grid. madmom's own networks
+remain as the fallback.
+
 madmom's *downbeat* tracker is used rather than its plain beat tracker, because
 it reports each beat's position within the bar. That single change supplies the
 BPM, the time signature and the bar boundaries from one model, and it removes
@@ -23,6 +27,17 @@ SUPPORTED_METERS = (3, 4)
 #: madmom operates on a 100 fps activation function.
 _FPS = 100
 
+#: The network that finds the beats; ``VIDICHORD_BEAT_TRACKER`` overrides.
+#: Beat This! (its small checkpoint, see beat_this_engine.checkpoint_name)
+#: matched madmom on the 15 reference songs - 76.8% major/minor against 76.6%,
+#: 7 songs better and 6 worse - in 8 s per song instead of 22, and it is
+#: MIT-licensed where madmom's networks are non-commercial.
+DEFAULT_TRACKER = "beat_this"
+#: How its output becomes a grid; ``VIDICHORD_BEAT_DECODER`` overrides. madmom's
+#: DBN (its code, not its networks) beat simple peak picking, 76.0% to 74.5%
+#: with the large model; peaks are the fallback when madmom is not installed.
+DEFAULT_DECODER = "dbn"
+
 
 def _madmom_threads() -> int:
     """Worker processes for madmom's 8-network downbeat ensemble.
@@ -32,10 +47,9 @@ def _madmom_threads() -> int:
     beat-tracking time. Requires ``multiprocessing.freeze_support()`` in the
     frozen build's entry point, which ``main.py`` provides.
     """
-    from ..config import PROCESS_POOLS_OK, int_env
+    from ..config import int_env
 
-    default = min(4, max(1, (os.cpu_count() or 4) // 3)) if PROCESS_POOLS_OK else 1
-    return int_env("VIDICHORD_BEAT_THREADS", default)
+    return int_env("VIDICHORD_BEAT_THREADS", min(4, max(1, (os.cpu_count() or 4) // 3)))
 
 
 @dataclass
@@ -197,6 +211,113 @@ def _track_beats_only(signal) -> list[float] | None:
     return [float(b) for b in beats] if beats is not None and len(beats) >= 4 else None
 
 
+def _tracker() -> str:
+    """Which network finds the beats: "beat_this" (default) or "madmom"."""
+    value = os.environ.get("VIDICHORD_BEAT_TRACKER", "").strip().lower()
+    return value if value in ("beat_this", "madmom") else DEFAULT_TRACKER
+
+
+def _decoder() -> str:
+    """How Beat This! activations become a grid: "dbn" or "peaks"."""
+    value = os.environ.get("VIDICHORD_BEAT_DECODER", "").strip().lower()
+    return value if value in ("dbn", "peaks") else DEFAULT_DECODER
+
+
+def _peaks(probability: np.ndarray, fps: int) -> np.ndarray:
+    """Beat This!'s own "minimal" decoding: local maxima above one half.
+
+    Maxima within 70 ms of a larger one are dropped, adjacent frames are
+    merged, as ``beat_this.model.postprocessor`` does.
+    """
+    from scipy.ndimage import maximum_filter1d
+
+    is_peak = (probability == maximum_filter1d(probability, size=7, mode="constant")) & (probability > 0.5)
+    frames = np.flatnonzero(is_peak)
+    merged: list[float] = []
+    count = 0
+    for frame in frames:
+        if merged and frame - merged[-1] <= 1:
+            count += 1
+            merged[-1] += (frame - merged[-1]) / count
+        else:
+            merged.append(float(frame))
+            count = 1
+    return np.asarray(merged) / fps
+
+
+def _regular_positions(times: list[float], downbeats: np.ndarray) -> tuple[list[int], int]:
+    """A steady bar numbering that best fits predicted downbeats.
+
+    The network predicts each downbeat on its own, so a missed one would leave
+    an eight-beat bar and a spurious one a one-beat bar. The meter is the
+    commonest bar length among the predictions, folded onto
+    :data:`SUPPORTED_METERS` (two-beat bars pair up into four, six split into
+    threes), and the phase the one that lands on the most predicted downbeats.
+    """
+    beats = np.asarray(times)
+    if len(beats) == 0:
+        return [], 4
+    marks = sorted({int(np.argmin(np.abs(beats - d))) for d in downbeats})
+    lengths = [b - a for a, b in zip(marks, marks[1:]) if b > a]
+    folded = [{2: 4, 6: 3, 8: 4, 12: 3}.get(n, n) for n in lengths]
+    folded = [n for n in folded if n in SUPPORTED_METERS]
+    meter = max(SUPPORTED_METERS, key=folded.count) if folded else 4
+    marked = set(marks)
+    phase = max(range(meter), key=lambda p: sum(1 for i in marked if i % meter == p))
+    return [((i - phase) % meter) + 1 for i in range(len(beats))], meter
+
+
+def _track_beat_this(y, sr: float) -> tuple[list[float], list[int], int] | None:
+    """Beats, bar positions and meter from Beat This!, or None."""
+    from . import beat_this_engine
+
+    if not beat_this_engine.available():
+        return None
+    try:
+        beat_p, down_p = beat_this_engine.activations(y, sr)
+    except Exception as exc:  # pragma: no cover - model/download dependent
+        print(f"Beat This! failed: {exc}", file=sys.stderr)
+        return None
+
+    from ._madmom_compat import madmom
+
+    if _decoder() == "dbn" and madmom is not None:
+        try:
+            from madmom.features.downbeats import DBNDownBeatTrackingProcessor
+
+            # As beat_this.model.postprocessor feeds madmom: a beat-but-not-
+            # downbeat class and a downbeat class, kept off exact 0 and 1.
+            eps = 1e-5
+            beat_p = beat_p * (1 - eps) + eps / 2
+            down_p = down_p * (1 - eps) + eps / 2
+            combined = np.vstack((np.maximum(beat_p - down_p, eps / 2), down_p)).T
+            processor = DBNDownBeatTrackingProcessor(
+                beats_per_bar=list(SUPPORTED_METERS), min_bpm=55.0, max_bpm=215.0,
+                fps=beat_this_engine.FPS, transition_lambda=100,
+                num_threads=len(SUPPORTED_METERS),
+            )
+            try:
+                result = processor(combined)
+            finally:
+                _close_madmom_pools(processor)
+        except Exception as exc:  # pragma: no cover
+            print(f"Beat This! DBN decoding failed: {exc}", file=sys.stderr)
+            result = None
+        if result is not None and len(result) >= 4:
+            positions = [int(row[1]) for row in result]
+            meter = max(positions)
+            if meter in SUPPORTED_METERS:
+                return [float(row[0]) for row in result], positions, meter
+
+    beats = _peaks(beat_p, beat_this_engine.FPS)
+    if len(beats) < 4:
+        return None
+    downbeats = _peaks(down_p, beat_this_engine.FPS)
+    times = [float(t) for t in beats]
+    positions, meter = _regular_positions(times, downbeats)
+    return times, positions, meter
+
+
 def _estimate_downbeat_offset(y, sr, times: list[float], meter: int) -> int:
     """Pick the bar phase whose downbeats carry the most onset energy."""
     import librosa
@@ -221,8 +342,9 @@ def _estimate_downbeat_offset(y, sr, times: list[float], meter: int) -> int:
 def track(y_44k, y_native, sr_native: float, duration: float) -> BeatGrid:
     """Build the beat grid for a track.
 
-    Tries madmom downbeat tracking, then madmom beat tracking with an
-    onset-energy phase estimate, then librosa's beat tracker.
+    Tries Beat This! (unless ``VIDICHORD_BEAT_TRACKER=madmom``), then madmom
+    downbeat tracking, then madmom beat tracking with an onset-energy phase
+    estimate, then librosa's beat tracker.
     """
     import librosa
 
@@ -231,10 +353,16 @@ def track(y_44k, y_native, sr_native: float, duration: float) -> BeatGrid:
     times: list[float] | None = None
     tracked = False
 
+    if _tracker() == "beat_this":
+        found = _track_beat_this(y_native, sr_native)
+        if found is not None:
+            times, positions, meter = found
+            tracked = True
+
     signal = None
     from ._madmom_compat import madmom
 
-    if madmom is not None:
+    if times is None and madmom is not None:
         try:
             from madmom.audio.signal import Signal
 

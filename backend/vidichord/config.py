@@ -85,12 +85,15 @@ def clean_path(value: str | os.PathLike[str] | None) -> Path | None:
         path = Path(path.drive + "\\") / str(path)[len(path.drive):]
     return path if path.is_absolute() else DATA_DIR / path
 
-# Whether spawning helper processes is affordable. In a onefile build every
-# spawned worker re-runs the executable, and the bootloader re-extracts the
-# whole bundle to a fresh temp directory per process - so what saves minutes
-# in a normal install costs more than it saves there. Onefile extraction dirs
-# are named "_MEIxxxx"; a onedir bundle lives in "_internal" beside the exe.
-PROCESS_POOLS_OK = not (FROZEN and _BUNDLE_ROOT.name.startswith("_MEI"))
+# Helper processes are affordable in every build, the single-file exe
+# included. A worker spawned there does re-run the executable, but the
+# bootloader passes its extraction directory to child processes through the
+# environment (_PYI_APPLICATION_HOME_DIR and friends), so a worker attaches to
+# the parent's _MEIxxxx folder instead of unpacking the bundle again. Checked
+# on PyInstaller 6.22: four pool workers, one _MEI folder, 0.25 s round trip.
+# Pools used to be switched off there on the assumption that each worker
+# re-extracted the bundle, which cost the exe 183 s of chord analysis that
+# takes 52 s from source.
 
 
 def int_env(name: str, default: int, minimum: int = 1) -> int:

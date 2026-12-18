@@ -33,9 +33,9 @@ and re-run stage 3 without transcribing the song again.
   │               align them onto the transcript     │
   │               recover verse/chorus structure     │
   ├──────────────────────────────────────────────────┤
-  │ 3. Chords     downbeat tracking → bars & BPM     │
-  │               librosa + Essentia + madmom        │──▶ 03_chords.json
-  │               HMM fusion, conditioned on key     │
+  │ 3. Chords     Beat This! downbeats → bars & BPM  │
+  │               lv-chordia + BTC + madmom + librosa│──▶ 03_chords.json
+  │               HMM fusion; key read off the chords│
   │               noise cleanup                      │
   ├──────────────────────────────────────────────────┤
   │ 4. Sheet      find passages with no singing      │
@@ -100,12 +100,16 @@ vocals stem and one without produces near-silence, which beats guessing at a
 voice through a full mix. It is still only a hint. Whether a song has words is
 always the user's call.
 
-Chord recognition deliberately stays on the full mix. The three engines are
+Chord recognition deliberately stays on the full mix. The chord engines are
 weighted by numbers measured against 15 hand-verified songs, and every song's
 per-engine predictions are stored so a re-run can re-fuse them in
 milliseconds; feeding the engines different audio would quietly invalidate
-both. That is an experiment worth running one day, with the reference sheets
-to score it. It is not a thing to assume.
+both. It was tried in 2026-12, against the reference sheets: every engine run
+on the separated accompaniment (drums, bass and other) scored 80.3%
+major/minor against the mix's 79.9% - 8 songs better, 4 worse, p = 0.39 - and
+slightly worse on sevenths and on the Hebrew songs; bass and other alone did
+no better. Not worth making chords wait for separation, which on the mix they
+do not.
 
 **Demucs is part of the install.** `requirements.txt` brings it, and PyTorch
 with it — the heaviest thing the app installs, about 650 MB on Windows the
@@ -119,33 +123,54 @@ install where it will not load, and nothing breaks: stage 5 records why it
 separated nothing, the player keeps playing the mix with no mixer to offer,
 and the lyrics are timed against the full recording. With it, expect a
 couple of extra minutes per song — measured at **158 s for a 3:39 track**, or
-0.72× its length, on a Core Ultra 7 265U with no GPU — and about 13 MB of Opus
-stems beside the 37 MB `audio.wav`. A CUDA GPU, if there is one, is used
-automatically and turns that into seconds.
+0.72× its length, on a Core Ultra 7 265U's CPU, before the window
+overlap was cut from Demucs's 0.25 to 0.1, which takes about 15% off that —
+and about 13 MB of Opus stems beside the 37 MB `audio.wav`. A CUDA GPU, if
+there is one, is used automatically and turns that into seconds. Failing
+that, an Intel GPU is used through OpenVINO: on that same laptop's integrated
+graphics a 3:46 song separated in 34–72 s instead of 160–181 s on its CPU. The
+first separation there spends about a minute exporting the model. The model is
+loaded once and kept for the next song.
 
 The first separation also downloads the model, roughly 80 MB, into
 `~/.cache/torch`.
 
-### Why three chord engines
+### Why four chord engines
 
-None is reliable alone, and they fail differently. **librosa** has the richest
-vocabulary (sevenths, sus, slash chords) but is confused by percussion, so it
-runs on the harmonic half of an HPSS split. **Essentia** only predicts triads
-but also reports the key. **madmom** is heavily smoothed, so it anchors the
-others.
+None is reliable alone, and they fail differently. **lv-chordia** and **BTC**
+(ChordMini's Bi-directional Transformer) are trained large-vocabulary models:
+they name sevenths, sus chords and inversions, not only major and minor, and
+lead the vote. **madmom**'s CNN/CRF is heavily smoothed and breaks their ties.
+**librosa** has the weakest ear but is the fallback source of slash-chord bass
+notes, and runs on the harmonic half of an HPSS split. All four are
+permissively licensed except madmom's networks (CC BY-NC-SA).
+
+The beat grid comes from **Beat This!** (MIT), a transformer that finds beats
+and downbeats; madmom's DBN turns its activations into a steady grid when
+madmom is installed. On the 15 reference songs its small checkpoint scored as
+well as madmom's own tracker (76.8% major/minor against 76.6%) in about a
+third of the time. `VIDICHORD_BEAT_TRACKER=madmom` brings madmom's back.
 
 A hidden Markov model fuses them: emission probabilities say how likely each
 engine's label is given a true chord, transition probabilities encode that
 chords persist and move by small steps around the circle of fifths, and the
-detected key weights chords that belong to it. Viterbi then decodes the whole
-song at once, which lets one confident engine overrule two mistaken ones
-without producing a progression that lurches between keys.
+key weights chords that belong to it. Viterbi then decodes the whole song at
+once, which lets one confident engine overrule two mistaken ones without
+producing a progression that lurches between keys. The key is the one most of
+the trained engines' chords belong to; it picked the right key on every
+reference song where it disagreed with Essentia's detector and the key is
+known.
 
-The engines are **not** weighted equally. madmom's pretrained CRF is worth far
-more than the other two, and the weights say so — 0.73 against 0.05 each. They
-still matter: they break madmom's ties, and librosa is the only source of the
-bass notes behind slash chords. Those numbers are measured, not guessed; see
-"Tuning chord extraction" below.
+The engines are **not** weighted equally — lv-chordia 0.95, BTC 0.9, madmom
+0.4, librosa 0.05. Adding lv-chordia and BTC to madmom and librosa took
+major/minor agreement with the reference sheets from 76.6% to 79.3% (13 songs
+better, 1 worse) and seventh-chord agreement from 69.3% to 73.5%. Those numbers
+are measured, not guessed; see "Tuning chord extraction" below.
+
+**Essentia** was the fourth engine until 2026-12. With the trained engines
+voting it changed no score, cost 27 s per song, and is AGPL-licensed, so it no
+longer runs; `VIDICHORD_ESSENTIA=1` brings it back. Its binaries are still
+bundled.
 
 A cleanup pass then absorbs chord runs shorter than two beats — real music
 rarely changes chord for a single beat, so those are almost always noise.
@@ -155,9 +180,10 @@ rarely changes chord for a single beat, so those are almost always noise.
 ## Setup
 
 **Use Python 3.12.** Everything else works on 3.13/3.14, but `madmom` — which
-supplies downbeat tracking and one of the three chord engines — cannot be built
-there. Without it VidiChord still runs, with bar lines estimated from onset
-energy rather than tracked and chords fused from two engines instead of three.
+supplies the beat grid's decoder and one of the four chord engines — cannot be
+built there. Without it VidiChord still runs: Beat This!'s beats are taken from
+its activation peaks instead, and chords are fused from three engines instead of
+four.
 
 ```bat
 devops\scripts\run_local.bat
@@ -283,15 +309,31 @@ Environment variables:
 | `VIDICHORD_WHISPER_THREADS` | CPU threads for transcription (default: all cores minus two) |
 | `VIDICHORD_WHISPER_BEAM` | Beam size (default `1`; the transcript is only a timing reference) |
 | `VIDICHORD_WHISPER_BATCH` | Windows decoded per batch (default `1` = sequential; try `8` on CUDA) |
-| `VIDICHORD_BEAT_THREADS` | Worker processes for madmom's downbeat ensemble (default: cores/3, max 4; 1 in the single-file exe, where each worker re-extracts the bundle) |
-| `VIDICHORD_CHORD_WORKERS` | Worker processes for madmom chord recognition (default: cores/4, max 4; 1 in the single-file exe) |
+| `VIDICHORD_BEAT_TRACKER` | `beat_this` (default) or `madmom`, the network that finds the beats |
+| `VIDICHORD_BEAT_MODEL` | Beat This! checkpoint: `small0` (default, 8 MB), `final0` (78 MB), or a checkpoint file |
+| `VIDICHORD_BEAT_DECODER` | `dbn` (default; needs madmom) or `peaks`, how Beat This!'s output becomes a grid |
+| `VIDICHORD_CHORDIA=0` | Do not run lv-chordia |
+| `VIDICHORD_BTC=0` | Do not run BTC |
+| `VIDICHORD_BTC_CHECKPOINT` | A BTC checkpoint file to use instead of downloading ChordMini's (36 MB) on first use |
+| `VIDICHORD_ESSENTIA=1` | Run Essentia as a fifth chord engine again (off by default) |
+| `VIDICHORD_BEAT_THREADS` | Worker processes for madmom's downbeat ensemble (default: cores/3, max 4; `1` to stay in one process) |
+| `VIDICHORD_CHORD_WORKERS` | Worker processes for madmom chord recognition (default: cores/4, max 4; `1` to stay in one process) |
 | `VIDICHORD_WHISPER_VAD` | `0` to transcribe instrumental passages too (default `1`: skip them) |
+| `VIDICHORD_WHISPER_BACKEND` | `openvino` to transcribe on an Intel GPU (Core Ultra integrated graphics or Arc) through OpenVINO GenAI. On a Core Ultra 7 265U, three Hebrew songs transcribed 2.3–3× faster, but it heard 3–5% fewer of the lyric words (forced alignment times those instead) and its word starts were within 0.3 s of the CPU's for 84–93% of words. Falls back to the CPU if OpenVINO, the GPU or the model is missing |
+| `VIDICHORD_OPENVINO_DEVICE` | OpenVINO device for transcription and separation (default `GPU`) |
+| `VIDICHORD_OPENVINO_MODEL` | OpenVINO build of large-v3-turbo: a Hugging Face repo or a local folder (default `OpenVINO/whisper-large-v3-turbo-int8-ov`) |
+| `VIDICHORD_OPENVINO_HEBREW_MODEL` | OpenVINO build of ivrit-ai's Hebrew model (default `shtarty/ivrit-whisper-large-v3-turbo-ov-int8`, a community export; make your own with `optimum-cli export openvino --model ivrit-ai/whisper-large-v3-turbo --weight-format int8 <folder>`) |
+| `VIDICHORD_ALIGN` | `0` to stop force-aligning the lyric words Whisper did not hear (they are then spread evenly instead) |
+| `VIDICHORD_ALIGN_MODEL` | Model that force-aligns them (default `small`, the language detector) |
 | `VIDICHORD_DEMUCS=0` | Do not separate stems, whatever the settings say |
 | `VIDICHORD_DEMUCS_MODEL` | Separation model (default `htdemucs`; `htdemucs_ft` is better and 4x slower) |
 | `VIDICHORD_DEMUCS_DEVICE` | `cpu` or `cuda`; by default CUDA when torch finds a GPU |
 | `VIDICHORD_DEMUCS_SEGMENT` | Seconds per chunk, to cut peak memory (htdemucs caps at 7.8) |
 | `VIDICHORD_DEMUCS_JOBS` | Parallel separation jobs |
+| `VIDICHORD_DEMUCS_OVERLAP` | Fraction of each window shared with the next (default `0.1`, about 15% faster than Demucs's own `0.25`) |
 | `VIDICHORD_DEMUCS_THREADS` | Torch CPU threads (default: all cores minus one) |
+| `VIDICHORD_DEMUCS_BACKEND` | `auto` (default): htdemucs runs on an Intel GPU through OpenVINO when one is found and there is no CUDA GPU; `openvino` to insist, `torch` to never. The network is exported from the installed model on first use (about a minute) and cached; any error falls back to torch |
+| `VIDICHORD_DEMUCS_PRECISION` | `f16` (default) or `f32` on the OpenVINO GPU. f16 is about twice as fast; its stems differ from torch's by less than two torch runs differ from each other |
 | `VIDICHORD_COOKIES` | Path to a `cookies.txt` for YouTube requests |
 | `VIDICHORD_COOKIES_BROWSER` | Read YouTube cookies from this browser, e.g. `firefox` |
 | `VIDICHORD_NO_YTDLP_UPDATE` | Set to `1` to stop VidiChord updating yt-dlp itself — at start-up, daily, and when YouTube refuses a download |
@@ -344,6 +386,13 @@ is — measured at 461 MB with them against 323 MB without, and about 20 s
 from double-click to a running app against about 11 s — because every launch
 unpacks the whole bundle first. The separation model itself (about 80 MB)
 downloads on the first song that is separated, as the speech models do.
+
+The 2026-12 engines brought it to 550 MB: lv-chordia with its weights, and
+OpenVINO for Intel GPUs (its runtime minus the NPU compiler and the model
+converters the app never uses). Launch to a running server still measured
+about 20 s. Beat This!'s and BTC's checkpoints (8 MB and 36 MB) download on
+first use, like Demucs's. Leaving out `vidichord/vendor/essentia`, which now
+only runs on request, would save a little more.
 
 One thing the exe does not carry is a JavaScript engine, because it is a separate
 program rather than a Python dependency. YouTube signs its download links and
@@ -416,8 +465,10 @@ Without madmom the same songs give 0.86 and 0.89 changes/bar, but that number
 is flattered by stretches decoded as silence: with two engines and no downbeat
 tracking, whole bars come back as no-chord. Fewer changes, less music.
 
-madmom also costs time — roughly 280s per song against 75s without, because its
-RNN beat tracker and CNN chord model both run over the full audio.
+madmom also costs time: its CNN chord model takes about 43 s of CPU per song, the
+most of any engine. Stage 3 as a whole, with Beat This! and all four engines,
+took 50–99 s per reference song (2026-12), and it runs alongside separation and
+transcription rather than after them.
 
 ### Tuning chord extraction
 
@@ -437,13 +488,18 @@ Running the tuner needs two things that a fresh checkout does not have:
 ```bat
 cd backend
 .venv\Scripts\pip install optuna
-python -m tools.tune_chords tools\reference.json --trials 500 --report
+python -m tools.build_reference_library tools\reference.json --library ..\reference_library
+python -m tools.tune_chords tools\reference.json --library ..\reference_library --metrics --fusion-only --report
 ```
 
-and a song library holding the 15 reference songs. The tuner matches them by
-the `video_id` in each entry, so re-importing those videos and running stages 1
-and 3 restores its input; songs it cannot find are listed as skipped, and it
-refuses to run a search on too few.
+`build_reference_library` imports the 15 reference songs into a library of
+their own (`reference_library/`, ignored by git), by the `video_id` in each
+entry, and runs chord analysis on them: about 20 minutes, mostly downloading.
+Songs it cannot find are listed as skipped, and the tuner refuses to search on
+too few. `--metrics` scores the stored sheets, a re-fuse and each engine alone
+at five levels (root, major/minor, with inversions, sevenths, segmentation),
+with a paired sign test, so a change can be judged song by song rather than by
+a mean.
 
 It is fast because it never re-runs the engines: every beat's per-engine
 prediction is stored on `03_chords.json`, so a trial re-fuses stored numbers in
@@ -459,6 +515,13 @@ defaults are hand-chosen rather than searched. The search will always try to
 switch cleanup off, because the objective cannot see flicker — that buys about
 1.7 points while pushing short runs from 0% to ~20%, which is why `--report`
 prints the noise metrics next to the accuracy. Judge both.
+
+`--fusion-only` holds cleanup and the key prior at their defaults and searches
+the engine and transition weights alone. That is how the 2026-12 weights were
+found, after lv-chordia and BTC joined: 80.0% → 80.4% major/minor across the 14
+alignable songs (6 better, 1 worse), sevenths 74.2% → 74.6%, Hebrew songs
+83.0% → 83.9%, with no change in flicker. Only the engine weights were adopted;
+the transition weights it found differed run to run and added 0.1 points.
 
 A third script, `tools/chordify_reference.py`, parsed those PDF exports into
 `reference.json`. It was removed once its input was gone, because it wrote its
@@ -487,12 +550,14 @@ backend/
       __init__.py                   stage runner, shared context and progress
       stage1_audio.py               YouTube or local audio into WAV
       stage2_lyrics.py              transcript, official lyrics, word timings and sections
-      stage3_chords.py              three chord engines fused onto a beat grid
+      stage3_chords.py              four chord engines fused onto a beat grid
       stage4_sheet.py               interleaves lyrics and chords into sheet blocks
       stage5_stems.py               Demucs separation, which never fails a run
     lyrics/
       __init__.py                   public exports for the lyrics package
-      whisper_engine.py             Whisper transcription and language detection
+      whisper_engine.py             Whisper transcription, language detection, forced alignment
+      openvino_whisper.py           opt-in Whisper on an Intel GPU through OpenVINO GenAI
+      timing.py                     word timing from LRClib, alignment and estimates
       providers.py                  official lyrics from LRClib and Genius
       structure.py                  verse and chorus section detection
       align.py                      timing official lyrics against the transcript
@@ -500,7 +565,10 @@ backend/
     chords/
       __init__.py                   package exports for chord recognition
       beats.py                      beat and downbeat tracking
-      engines.py                    the three engines, reduced to beat labels
+      beat_this_engine.py           Beat This! activations, and its mel spectrogram
+      chordia_engine.py             lv-chordia large-vocabulary chords
+      btc_engine.py                 ChordMini's BTC large-vocabulary chords
+      engines.py                    every engine, reduced to beat labels
       fusion.py                     HMM fusion of the engines' predictions
       cleanup.py                    chord noise removal and its metrics
       vocabulary.py                 chord spelling, parsing and key theory
@@ -508,6 +576,7 @@ backend/
     stems/
       __init__.py                   public exports for source separation
       demucs_engine.py              Demucs, and why it is not always there
+      openvino_demucs.py            opt-in htdemucs network on an Intel GPU through OpenVINO
     sheet/
       __init__.py                   re-exports for sheet assembly
       layout.py                     aligning chords above lyrics by column
@@ -516,15 +585,25 @@ backend/
       export.py                     songbook text and JSON output
     vendor/
       __init__.py                   package marker for bundled binaries
-      essentia/                     bundled Essentia extractor and its DLLs
+      essentia/                     bundled Essentia extractor and its DLLs (off by default)
+      beat_this/                    Beat This! network (MIT), without its torchaudio front end
+      btc/                          ChordMini's BTC network (MIT)
   tools/
     reference.json                  beat-level chord ground truth, 15 songs
     tune_chords.py                  Optuna search for fusion and cleanup settings
+    build_reference_library.py      imports the reference songs and runs chord analysis
+    chord_metrics.py                root/majmin/sevenths/segmentation scores and sign test
+    lyric_timing.py                 word-timing error against hand-placed Audacity labels
   tests/
     conftest.py                     puts backend/ on the test import path
     test_align.py                   lyric-to-transcript alignment and line timing
     test_audio.py                   YouTube cookie, retry and JavaScript engine tests
     test_chords.py                  chord vocabulary, key, fusion and cleanup tests
+    test_chord_metrics.py           chord scoring, sign test and lyric timing tools
+    test_new_engines.py             Beat This!, large-vocabulary votes and the chord key
+    test_timing.py                  word timing sources, alignment windows and estimates
+    test_openvino_whisper.py        GPU transcription path against a fake pipeline
+    test_openvino_demucs.py         GPU separation split checked against demucs itself
     test_instrumental.py            lyrics-not-found prompt and instrumental sheets
     test_language.py                sung language detection and transcript cache
     test_lookup.py                  YouTube title to search query variants

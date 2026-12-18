@@ -31,6 +31,64 @@ def _configure_hf() -> None:
     os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 
+def _opt_out_of_power_throttling() -> None:
+    """Ask Windows to run this process at full speed even when it is not in view.
+
+    Windows decides how hard to run a process from its window: one that is
+    hidden or minimised gets a low quality-of-service level, and on battery
+    that means efficiency cores at their most efficient clock. VidiChord's
+    window is a console that sits behind the browser for the whole of a
+    minutes-long analysis, which is exactly the case the heuristic gets wrong.
+    Opting out of execution-speed throttling is the documented way to say so:
+    ControlMask names the mechanism, a zero StateMask switches it off.
+
+    Best effort. Windows releases without the setting reject the call, and
+    nothing here is worth failing start-up over.
+    """
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _PowerThrottlingState(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.ULONG),
+                ("ControlMask", wintypes.ULONG),
+                ("StateMask", wintypes.ULONG),
+            ]
+
+        process_power_throttling = 4  # PROCESS_INFORMATION_CLASS.ProcessPowerThrottling
+        state = _PowerThrottlingState(
+            Version=1,  # PROCESS_POWER_THROTTLING_CURRENT_VERSION
+            ControlMask=0x1,  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            StateMask=0,
+        )
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.SetProcessInformation.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+        ]
+        kernel32.SetProcessInformation.restype = wintypes.BOOL
+        kernel32.SetProcessInformation(
+            kernel32.GetCurrentProcess(),
+            process_power_throttling,
+            ctypes.byref(state),
+            ctypes.sizeof(state),
+        )
+    except Exception:
+        pass
+
+
+# At module level rather than in main(), so that it also runs in the worker
+# processes chord analysis spawns: each one re-runs this file - as __main__ in
+# the frozen build, where freeze_support() below then takes over, and as
+# __mp_main__ from source - but neither reaches main(). Children do not
+# inherit the setting (checked: a child of an opted-out process reads back the
+# system default), so each process has to ask for itself.
+_opt_out_of_power_throttling()
+
+
 def _configure_path() -> None:
     """Put the bundled ffmpeg on PATH, and warn if Node.js is missing.
 

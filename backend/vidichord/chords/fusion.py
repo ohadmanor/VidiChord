@@ -44,24 +44,44 @@ _CIRCLE = {
 #: Chord qualities sharing a root, over which near-miss probability is spread.
 _QUALITIES_PER_ROOT = len(QUALITIES)
 
+#: Engines that name full chords (sevenths, sus, inversions), compared by
+#: quality rather than reduced to a triad first, so what they know beyond
+#: major and minor is not thrown away.
+FULL_VOCABULARY_ENGINES = ("chordia", "btc")
+
+#: Share of a full-vocabulary engine's match weight a state with the same
+#: triad but another quality gets: its ``C7`` is still good evidence for ``C``.
+_SAME_TRIAD_SHARE = 0.6
+
 
 class EmissionWeights(BaseModel):
     """How much to trust each engine when it agrees with a candidate chord.
 
     These are tuned values, not guesses: they were fitted against 15
     hand-verified reference sheets by re-fusing stored engine predictions
-    (see ``backend/tools/tune_chords.py``). The headline finding is that
-    madmom's pretrained CRF is worth far more than the other two - dropping
-    librosa and Essentia to near-abstention is +4 points of chord accuracy on
-    its own. Both still contribute: they break madmom's ties, and librosa is
-    the only source of the bass notes behind slash chords.
+    (see ``backend/tools/tune_chords.py``). In 2026-08, with three engines,
+    madmom's pretrained CRF was worth far more than the other two - dropping
+    librosa and Essentia to near-abstention was +4 points on its own.
+
+    Re-fitted 2026-12 for the large-vocabulary engines (``--fusion-only``,
+    cleanup and key prior held at their defaults): lv-chordia and BTC now lead,
+    madmom drops to a tie-breaker and silence is trusted more. 80.0% -> 80.4%
+    major/minor, 6 songs better and 1 worse, sevenths 74.2% -> 74.6%, Hebrew
+    songs 83.0% -> 83.9%, no added flicker. Silencing madmom entirely cost 0.9
+    points, so it stays. Essentia no longer runs by default; its weight only
+    matters with ``VIDICHORD_ESSENTIA=1``. librosa remains the fallback source
+    of bass notes for slash chords.
     """
 
     essentia_match: float = 0.05
     librosa_match: float = 0.05
-    madmom_match: float = 0.73
+    madmom_match: float = 0.4
+    #: The large-vocabulary engines: lv-chordia (``chordia_engine``) and
+    #: ChordMini's BTC (``btc_engine``).
+    chordia_match: float = 0.95
+    btc_match: float = 0.9
     #: Probability mass given to "no chord" when an engine reports silence.
-    none_state_bias: float = 0.47
+    none_state_bias: float = 0.9
 
 
 class TransitionWeights(BaseModel):
@@ -168,6 +188,7 @@ class _EmissionModel:
         self._librosa_cache: dict[str, np.ndarray] = {}
         self._essentia_cache: dict[str, np.ndarray] = {}
         self._madmom_cache: dict[str, np.ndarray] = {}
+        self._full_caches: dict[str, dict[str, np.ndarray]] = {}
 
         self.key_weights = self._build_key_weights(key)
 
@@ -252,12 +273,46 @@ class _EmissionModel:
         cache[observed] = vector
         return vector
 
+    def _full_vector(self, observed: str, engine: str) -> np.ndarray:
+        """A full-vocabulary engine's vote: by quality, then triad, then root."""
+        cache = self._full_caches.setdefault(engine, {})
+        cached = cache.get(observed)
+        if cached is not None:
+            return cached
+
+        weights = self.config.emission_weights
+        matched = getattr(weights, f"{engine}_match")
+        base = observed.split("/")[0]
+        observed_triad = triad_of(base)
+        observed_root = split_chord(base)[0]
+
+        vector = np.empty(self.size)
+        for index, state in enumerate(self.states):
+            if state == NO_CHORD:
+                vector[index] = (
+                    weights.none_state_bias
+                    if observed_root == NO_CHORD
+                    else (1.0 - weights.none_state_bias) / (self.size - 1)
+                )
+            elif base == state:
+                vector[index] = matched
+            elif observed_triad == self._triads[index]:
+                vector[index] = matched * _SAME_TRIAD_SHARE
+            elif observed_root != NO_CHORD and observed_root == self._roots[index]:
+                vector[index] = 0.12
+            else:
+                vector[index] = 0.08 / 23
+
+        cache[observed] = vector
+        return vector
+
     def matrix(
         self,
         librosa_obs: list[str] | None,
         essentia_obs: list[str] | None,
         madmom_obs: list[str] | None,
         n_beats: int,
+        extra: dict[str, list[str]] | None = None,
     ) -> np.ndarray:
         """Log-emission matrix of shape ``(beats, states)``.
 
@@ -279,6 +334,8 @@ class _EmissionModel:
                 probability = probability * self._triad_vector(
                     madmom_obs[beat], "madmom_match", self._madmom_cache
                 )
+            for engine, observations in (extra or {}).items():
+                probability = probability * self._full_vector(observations[beat], engine)
             rows.append(probability)
         return np.log(np.array(rows) + 1e-100)
 
@@ -289,14 +346,18 @@ def decode(
     madmom_obs: list[str] | None = None,
     config: FusionConfig | None = None,
     key: str = "",
+    extra: dict[str, list[str]] | None = None,
 ) -> list[str]:
     """Decode the most likely chord sequence from the engines' observations.
 
     Pass None for any engine that produced nothing, so it abstains rather than
-    voting for silence.
+    voting for silence. ``extra`` holds the full-vocabulary engines by name
+    (:data:`FULL_VOCABULARY_ENGINES`); one left out abstains the same way.
     """
     config = config or FusionConfig()
-    observations = [o for o in (librosa_obs, essentia_obs, madmom_obs) if o is not None]
+    extra = {name: obs for name, obs in (extra or {}).items() if obs is not None}
+    observations = [o for o in (librosa_obs, essentia_obs, madmom_obs, *extra.values())
+                    if o is not None]
     if not observations:
         return []
     n_beats = len(observations[0])
@@ -308,7 +369,7 @@ def decode(
     none_index = states.index(NO_CHORD)
 
     emissions = _EmissionModel(states, config, key).matrix(
-        librosa_obs, essentia_obs, madmom_obs, n_beats
+        librosa_obs, essentia_obs, madmom_obs, n_beats, extra
     )
     log_transitions = np.log(build_transition_matrix(states, config) + 1e-100)
 
@@ -333,23 +394,24 @@ def decode(
         path[beat - 1] = backpointers[beat, path[beat]]
 
     decoded = [states[index] for index in path]
-    if librosa_obs is None:
-        return decoded
-    return _restore_slash_chords(decoded, librosa_obs)
+    # A trained bass head outranks librosa's bass chroma where both speak.
+    sources = [obs for name, obs in extra.items()] + ([librosa_obs] if librosa_obs else [])
+    return _restore_slash_chords(decoded, sources) if sources else decoded
 
 
-def _restore_slash_chords(decoded: list[str], librosa_obs: list[str]) -> list[str]:
-    """Re-attach bass notes that only librosa detects.
+def _restore_slash_chords(decoded: list[str], sources: list[list[str]]) -> list[str]:
+    """Re-attach bass notes the engines heard, first source first.
 
-    The decoder works over root-position chords, so an inversion librosa found
-    is carried back over whenever the fused chord agrees with its base triad.
+    The decoder works over root-position chords, so an inversion an engine
+    found is carried back over whenever the fused chord agrees with its base.
     """
     out: list[str] = []
-    for chord, observed in zip(decoded, librosa_obs):
-        if "/" in observed:
-            base, _, bass = observed.partition("/")
-            if chord == base:
-                out.append(f"{chord}/{bass}")
-                continue
+    for beat, chord in enumerate(decoded):
+        for observed in (source[beat] for source in sources):
+            if "/" in observed:
+                base, _, bass = observed.partition("/")
+                if chord == base:
+                    chord = f"{chord}/{bass}"
+                    break
         out.append(chord)
     return out

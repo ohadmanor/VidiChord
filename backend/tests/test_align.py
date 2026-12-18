@@ -145,5 +145,8 @@ class TestLrcAndInterpolation:
             (30.5, "Repeated chorus"),
         ]
 
-        interpolated = stage2_lyrics._interpolate_missing([None, None, 6.0], fallback_end=10.0)
-        assert interpolated[0] < interpolated[1] < interpolated[2] == 6.0
+        from vidichord.lyrics import timing
+
+        timings = [timing.Timing(), timing.Timing(), timing.Timing(6.0, 6.4, timing.HEARD)]
+        timing.estimate(timings, [3, 3, 3], horizon=10.0)
+        assert timings[0].start < timings[1].start < timings[2].start == 6.0

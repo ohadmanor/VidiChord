@@ -46,13 +46,21 @@ _TWO_CHAR_ROOTS = frozenset(
     root for root in list(ROOTS) + list(_ENHARMONIC) if len(root) == 2
 )
 
-#: madmom quality labels mapped onto ours.
-_MADMOM_QUALITIES = {
+#: Harte quality labels (madmom, lv-chordia, mir_eval) mapped onto ours: the
+#: nearest quality the decoder has, never a different family. Extensions
+#: fold onto their seventh (``min9`` is ``m7``, ``13`` is ``7``).
+_HARTE_QUALITIES = {
     "maj": "", "min": "m", "dim": "dim", "aug": "aug",
     "maj7": "maj7", "min7": "m7", "7": "7",
-    "sus4": "sus4", "sus2": "sus2", "minmaj7": "m",
+    "sus4": "sus4", "sus2": "sus2", "sus4(b7)": "sus4", "minmaj7": "m",
     "maj6": "", "min6": "m", "hdim7": "dim", "dim7": "dim",
+    "maj9": "maj7", "min9": "m7", "9": "7", "11": "7", "13": "7",
+    "min11": "m7", "min13": "m7", "maj13": "maj7",
 }
+
+#: Harte scale degrees, as semitones above the root, for bass notes.
+_DEGREES = {"1": 0, "2": 2, "3": 4, "4": 5, "5": 7, "6": 9, "7": 11,
+            "9": 2, "11": 5, "13": 9}
 
 
 def all_states() -> list[str]:
@@ -117,17 +125,59 @@ def chord_tones(root: str, quality: str) -> list[str]:
     return [ROOTS[(base + step) % 12] for step in QUALITY_INTERVALS[quality]]
 
 
-def parse_madmom_label(label: str) -> str:
-    """Convert a madmom ``root:quality`` label into our spelling."""
-    if not label or label == NO_CHORD:
+def _harte_quality(quality: str) -> str:
+    if quality in _HARTE_QUALITIES:
+        return _HARTE_QUALITIES[quality]
+    # Unknown: keep the family. Falling back to major, as this once did,
+    # turned every unlisted minor chord into its parallel major.
+    for prefix, ours in (("minmaj", "m"), ("min", "m"), ("hdim", "dim"), ("dim", "dim"),
+                         ("aug", "aug"), ("sus2", "sus2"), ("sus4", "sus4")):
+        if quality.startswith(prefix):
+            return ours
+    return ""
+
+
+def _degree_semitones(degree: str) -> int | None:
+    flats = len(degree) - len(degree.lstrip("b#"))
+    shift = degree[:flats].count("#") - degree[:flats].count("b")
+    base = _DEGREES.get(degree[flats:])
+    return None if base is None else base + shift
+
+
+def parse_harte_label(label: str, keep_bass: bool = True) -> str:
+    """Convert a Harte ``root:quality/bass`` label into our spelling.
+
+    ``A:min/b3`` becomes ``Am/C``: the bass degree is spelled as a note.
+    A bare root (``C``) is major, as Harte defines it; ``N`` and ``X`` are
+    no chord.
+    """
+    if not label or label in (NO_CHORD, "X"):
         return NO_CHORD
-    root, _, quality = label.partition(":")
-    # madmom appends inversions after a slash, e.g. "C:maj/3" - drop them.
-    quality = quality.split("/")[0]
+    root, _, rest = label.partition(":")
+    if "/" in root:  # "C/3": a bare root with a bass
+        root, _, bass = root.partition("/")
+        quality = "maj"
+    else:
+        quality, _, bass = rest.partition("/")
+        quality = quality or "maj"
     root = _ENHARMONIC.get(root, root)
     if root not in _ROOT_INDEX:
         return NO_CHORD
-    return f"{root}{_MADMOM_QUALITIES.get(quality, '')}"
+    text = f"{root}{_harte_quality(quality)}"
+    if keep_bass and bass:
+        semitones = _degree_semitones(bass)
+        if semitones:
+            text += "/" + ROOTS[(_ROOT_INDEX[root] + semitones) % 12]
+    return text
+
+
+def parse_madmom_label(label: str) -> str:
+    """Convert a madmom ``root:quality`` label into our spelling.
+
+    Inversions are dropped: madmom's recogniser never reports one, and the
+    bass notes behind slash chords come from the librosa engine.
+    """
+    return parse_harte_label(label, keep_bass=False)
 
 
 def root_index(root: str) -> int:
@@ -200,3 +250,36 @@ def scale_roots(key: str) -> set[str]:
     base = _ROOT_INDEX[root]
     steps = _MAJOR_STEPS if mode == "major" else _MINOR_STEPS
     return {ROOTS[(base + step) % 12] for step in steps}
+
+
+#: What a beat on a key's own tonic chord counts for, on top of counting as
+#: one of the key's chords. It is what tells a major key from its relative
+#: minor, which share every chord.
+_TONIC_WEIGHT = 1.0
+
+
+def key_from_chords(labels) -> str:
+    """The key whose chords cover the most of these per-beat labels.
+
+    ``"G major"`` / ``"E minor"``, or "" when no label names a chord. With the
+    trained engines' chords this stands in for an audio key detector: in pop
+    music the key is, nearly by definition, the one most of the chords belong
+    to.
+    """
+    counts: dict[str, int] = {}
+    for label in labels:
+        if split_chord(label)[0] != NO_CHORD:
+            triad = triad_of(label)
+            counts[triad] = counts.get(triad, 0) + 1
+    if not counts:
+        return ""
+    best, best_score = "", -1.0
+    for root in ROOTS:
+        for mode, tonic in (("major", root), ("minor", f"{root}m")):
+            key = f"{root} {mode}"
+            chords = diatonic_chords(key)
+            score = sum(n for chord, n in counts.items() if chord in chords)
+            score += _TONIC_WEIGHT * counts.get(tonic, 0)
+            if score > best_score:
+                best, best_score = key, score
+    return best

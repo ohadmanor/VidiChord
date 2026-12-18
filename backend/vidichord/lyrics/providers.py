@@ -3,21 +3,26 @@
 Whisper supplies timing, these supply the words. Two providers, tried in order:
 
 ``LRClib``
-    A lyrics API. Best case it returns *synced* LRC, which gives per-line
-    timestamps directly and makes alignment unnecessary.
+    A lyrics API. Best case it returns *synced* LRC with per-line timestamps,
+    and some entries also time every word (``hasWordSync``). Either way the
+    times were made against *a* recording of the song, so stage 2 shifts
+    them onto this one rather than trusting them outright.
 
 ``Genius`` (via a DuckDuckGo search)
     HTML scrape. No timing, but the pages carry ``[Verse 1]`` / ``[Chorus]``
     headers, which is where the song structure comes from.
 
 Ported from ``lyric_extractor/core.py`` with the network calls given explicit
-timeouts and a truthful User-Agent.
+timeouts. LRClib, an API that asks clients to identify themselves, gets a
+truthful User-Agent; the DuckDuckGo and Genius pages are fetched with a
+browser's headers, because neither serves an unidentified script.
 """
 
 from __future__ import annotations
 
 import difflib
 import re
+import time
 import urllib.parse
 from dataclasses import dataclass
 from html import unescape
@@ -44,6 +49,14 @@ _DDG_HTML = "https://html.duckduckgo.com/html/"
 _TIMEOUT = 20
 _ATTEMPTS = 3
 
+#: LRClib asks clients to wait as long as its Retry-After says; past this
+#: many seconds the lookup moves on instead of holding the run up.
+_MAX_RETRY_AFTER = 10.0
+
+#: A recording whose length is within this of the video's is taken to be the
+#: same edit - LRClib's own /api/get matches on the same tolerance.
+_SAME_EDIT_SECONDS = 2.0
+
 #: Artist-name similarity required when a query is filtered by artist.
 _ARTIST_SIMILARITY = 0.6
 
@@ -60,6 +73,9 @@ class LyricsMatch:
     source: LyricsSource
     #: Raw LRC text when the provider had per-line timings.
     synced_lyrics: str | None = None
+    #: Per synced line, ``(word, start seconds)`` for every word, when the
+    #: provider timed words as well as lines.
+    word_lines: list[list[tuple[str, float]]] | None = None
 
 
 def check_overlap(transcript: str, lyrics: str) -> float:
@@ -107,6 +123,11 @@ def fetch_lrclib(
                 return None
             continue
 
+        if response.status_code in (429, 503) and attempt < _ATTEMPTS - 1:
+            wait = _retry_after(response)
+            if wait is not None:
+                time.sleep(wait)
+                continue
         if response.status_code != 200:
             return None
 
@@ -133,12 +154,18 @@ def fetch_lrclib(
         if not candidates:
             return None
 
-        def _score(item: dict) -> tuple[int, float]:
+        def _score(item: dict) -> tuple[int, int, int, float]:
             has_synced = 1 if item.get("syncedLyrics") else 0
             dur_penalty = 0.0
+            same_edit = 0
             if expected_duration and expected_duration > 0 and item.get("duration"):
-                dur_penalty = -abs(float(item["duration"]) - expected_duration)
-            return (has_synced, dur_penalty)
+                difference = abs(float(item["duration"]) - expected_duration)
+                dur_penalty = -difference
+                same_edit = 1 if difference <= _SAME_EDIT_SECONDS else 0
+            # Timings are only worth having when they were made against this
+            # edit of the song, so length decides before word sync does.
+            has_words = 1 if item.get("hasWordSync") else 0
+            return (has_synced, same_edit, has_words, dur_penalty)
 
         best = max(candidates, key=_score)
         return LyricsMatch(
@@ -146,9 +173,57 @@ def fetch_lrclib(
             artist=best.get("artistName") or "",
             lyrics=best.get("plainLyrics") or "",
             synced_lyrics=best.get("syncedLyrics"),
+            word_lines=parse_word_sync(best.get("lyricsfile")) if best.get("hasWordSync") else None,
             source=LyricsSource.LRCLIB,
         )
     return None
+
+
+def _retry_after(response) -> float | None:
+    """Seconds LRClib asked us to wait, if it said and it is not too long."""
+    raw = (response.headers.get("Retry-After") or "").strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        return None
+    return seconds if 0.0 <= seconds <= _MAX_RETRY_AFTER else None
+
+
+def parse_word_sync(lyricsfile: str | None) -> list[list[tuple[str, float]]] | None:
+    """Word timings from an LRClib ``lyricsfile`` document, line by line.
+
+    The document is YAML: ``lines`` holds each synced line with its
+    ``words``, every word a ``text`` and a ``start_ms``. None when there is
+    no document, it does not parse, or it times no words.
+    """
+    if not lyricsfile:
+        return None
+    try:
+        import yaml
+
+        document = yaml.safe_load(lyricsfile)
+    except Exception:
+        return None
+    if not isinstance(document, dict) or not isinstance(document.get("lines"), list):
+        return None
+
+    lines: list[list[tuple[str, float]]] = []
+    for line in document["lines"]:
+        if not isinstance(line, dict):
+            return None
+        words: list[tuple[str, float]] = []
+        for word in line.get("words") or []:
+            if not isinstance(word, dict) or "start_ms" not in word:
+                return None
+            try:
+                start = float(word["start_ms"]) / 1000.0
+            except (TypeError, ValueError):
+                return None
+            words.append((str(word.get("text", "")).strip(), start))
+        if not words:
+            return None
+        lines.append(words)
+    return lines or None
 
 
 # ---------------------------------------------------------------------------

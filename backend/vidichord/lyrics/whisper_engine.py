@@ -72,8 +72,10 @@ _CPU_THREADS = int_env("VIDICHORD_WHISPER_THREADS", max(4, (os.cpu_count() or 8)
 _BEAM_SIZE = int_env("VIDICHORD_WHISPER_BEAM", 1)
 
 #: 30-second windows decoded per batch; 1 means sequential decoding.
-#: Off by default: ctranslate2 4.8's batched encoder overflows its worker
+#: Off by default: ctranslate2's batched encoder overflows its worker
 #: threads' stack on Windows CPU builds (a hard crash, not an exception).
+#: Seen on 4.8 and again on 4.9.2, where a 90 s clip survives batches of 8
+#: but every full song does not, and KMP_STACKSIZE does not help.
 #: Worth enabling on CUDA, where batching is a large win and the crash was
 #: not observed.
 _BATCH_SIZE = int_env("VIDICHORD_WHISPER_BATCH", 1)
@@ -81,6 +83,37 @@ _BATCH_SIZE = int_env("VIDICHORD_WHISPER_BATCH", 1)
 #: Escape hatch: VIDICHORD_WHISPER_VAD=0 transcribes everything, for the
 #: rare mix whose vocals Silero misses even at the gentle threshold below.
 _USE_VAD = int_env("VIDICHORD_WHISPER_VAD", 1, minimum=0) > 0
+
+#: Silero's defaults are tuned for speech; sung vocals sitting low in a mix
+#: score under its 0.5 threshold and whole outros vanish from the transcript.
+#: Detect gently, pad generously.
+_VAD_PARAMETERS = {
+    "threshold": 0.3,
+    "min_silence_duration_ms": 1000,
+    "speech_pad_ms": 600,
+}
+
+#: Seconds of silence around a suspected hallucination that make faster-whisper
+#: skip it and look again (needs word timestamps, which are always on here).
+_HALLUCINATION_SILENCE = 2.0
+
+#: Longest window ``align`` accepts: one pass of Whisper's encoder.
+ALIGN_WINDOW = 30.0
+#: Windows ``align`` encodes in one call.
+_ALIGN_BATCH = 4
+
+
+def _align_model() -> str:
+    """The model that times known words: ``VIDICHORD_ALIGN_MODEL``, else the detector.
+
+    Alignment asks where words are, not what they are, and the small detector
+    model answers that as well as the large ones: on a Hebrew song its word
+    starts matched the large ivrit-ai model's to the centisecond, all within
+    0.3 s, in under half the time. It is usually loaded already, for language
+    detection.
+    """
+    return os.environ.get("VIDICHORD_ALIGN_MODEL", "").strip() or DETECTION_MODEL
+
 
 #: ``(message, fraction=None)``: the fraction is how far through the recording
 #: decoding has got, from 0 to 1, when that is known.
@@ -173,6 +206,15 @@ def _collect_segments(
     return segments
 
 
+def _decoded(audio):
+    """The 16 kHz mono waveform Whisper reads, decoding ``audio`` if it is a path."""
+    if isinstance(audio, (str, os.PathLike)):
+        from faster_whisper.audio import decode_audio
+
+        return decode_audio(str(audio), sampling_rate=_SAMPLE_RATE)
+    return audio
+
+
 _SHARED_MODELS: dict[str, Any] = {}
 _SHARED_LOCK = threading.Lock()
 
@@ -203,8 +245,11 @@ class WhisperEngine:
             self._models[name] = model
             return model
 
-    def detect_language(self, audio_path: str) -> str:
+    def detect_language(self, audio) -> str:
         """Identify the sung language by sampling across the track.
+
+        ``audio`` is a file path, or the 16 kHz mono waveform already decoded
+        from one.
 
         Runs on a small model over short windows, so it costs seconds rather
         than the minutes a full transcription takes.
@@ -224,9 +269,7 @@ class WhisperEngine:
         model = self._load(DETECTION_MODEL)
 
         try:
-            from faster_whisper.audio import decode_audio
-
-            waveform = decode_audio(audio_path, sampling_rate=_SAMPLE_RATE)
+            waveform = _decoded(audio)
             span = int(DETECTION_WINDOW * _SAMPLE_RATE)
 
             scores: dict[str, float] = {}
@@ -250,7 +293,7 @@ class WhisperEngine:
             # wrong model.
             traceback.print_exc()
 
-        _segments, info = model.transcribe(audio_path, without_timestamps=True)
+        _segments, info = model.transcribe(audio, without_timestamps=True)
         return info.language
 
     def transcribe(
@@ -266,17 +309,29 @@ class WhisperEngine:
         on the artifact and decides text direction downstream, not just which
         model to load.
         """
+        # Decoded once and handed to every pass below - language detection,
+        # the filtered transcription and the unfiltered fallback - each of
+        # which would otherwise decode the file again from scratch.
+        audio = _decoded(audio_path)
+
         if language is None:
             if on_progress:
                 # The detector is fetched from Hugging Face the first time it
                 # is asked for - about half a gigabyte, with nothing on screen
                 # while it arrives unless the wait is named here.
                 on_progress("Detecting language (downloads the detector on first run)...")
-            language = self.detect_language(audio_path)
+            language = self.detect_language(audio)
             if on_progress:
                 on_progress(f"Detected language: {language}")
 
         model_name = self.model_override or model_for_language(language)
+        duration = len(audio) / float(_SAMPLE_RATE)
+
+        gpu = self._transcribe_openvino(audio, model_name, language, initial_prompt,
+                                        on_progress, duration)
+        if gpu is not None:
+            return gpu
+
         if on_progress:
             on_progress(f"Loading model '{model_name}'...")
         model = self._load(model_name)
@@ -289,18 +344,12 @@ class WhisperEngine:
             # decodes to the 448-token cap before giving up.
             "condition_on_previous_text": False,
         }
+        options["hallucination_silence_threshold"] = _HALLUCINATION_SILENCE
         if _USE_VAD:
             # Skip instrumental passages instead of decoding them. There are
             # no words there to time, only hallucinations to clean up.
             options["vad_filter"] = True
-            # Silero's defaults are tuned for speech; sung vocals sitting low
-            # in a mix score under its 0.5 threshold and whole outros vanish
-            # from the transcript. Detect gently, pad generously.
-            options["vad_parameters"] = {
-                "threshold": 0.3,
-                "min_silence_duration_ms": 1000,
-                "speech_pad_ms": 600,
-            }
+            options["vad_parameters"] = dict(_VAD_PARAMETERS)
         if language:
             options["language"] = language
         if initial_prompt:
@@ -309,8 +358,7 @@ class WhisperEngine:
 
         if on_progress:
             on_progress("Transcribing audio...")
-        raw_segments, info = self._start_transcription(model, audio_path, options)
-        duration = getattr(info, "duration", 0.0) or 0.0
+        raw_segments, info = self._start_transcription(model, audio, options)
         segments = _collect_segments(raw_segments, on_progress, duration)
 
         # Judged before the fallback below runs: whatever that pass decodes
@@ -318,15 +366,14 @@ class WhisperEngine:
         vocals_detected = bool(segments)
 
         if not segments and _USE_VAD:
-            # Silero heard no vocals at all - quiet singing it cannot follow,
-            # or a genuine instrumental. Decode everything, as the pre-VAD
+            # The voice filter heard no vocals at all - quiet singing it
+            # cannot follow, or a genuine instrumental. Decode everything, as the pre-VAD
             # behaviour did, so downstream still gets whatever there is.
             if on_progress:
                 on_progress("No vocals detected; transcribing without the filter...")
             options["vad_filter"] = False
             options.pop("vad_parameters", None)
-            raw_segments, info = self._start_transcription(model, audio_path, options)
-            duration = getattr(info, "duration", 0.0) or 0.0
+            raw_segments, info = self._start_transcription(model, audio, options)
             segments = _collect_segments(raw_segments, on_progress, duration)
 
         return Transcript(
@@ -335,8 +382,132 @@ class WhisperEngine:
             vocals_detected=vocals_detected,
         )
 
+    def _transcribe_openvino(self, audio, model_name, language, initial_prompt,
+                             on_progress, duration) -> Transcript | None:
+        """Transcribe on the Intel GPU when asked to and able; None means use the CPU.
+
+        Any failure - no driver, no OpenVINO build of the model, a pipeline
+        error - falls back to faster-whisper rather than failing the stage.
+        """
+        from . import openvino_whisper
+
+        if not openvino_whisper.requested():
+            return None
+        if not openvino_whisper.available() or openvino_whisper.model_source(model_name) is None:
+            print(f"OpenVINO Whisper unavailable for {model_name!r} on "
+                  f"{openvino_whisper.device()}; using the CPU.", file=sys.stderr)
+            return None
+
+        def piece_done(seconds: float) -> None:
+            if on_progress:
+                minutes, rest = divmod(int(seconds), 60)
+                fraction = min(1.0, seconds / duration) if duration > 0 else None
+                on_progress(f"Transcribing audio... ({minutes}:{rest:02d} done)", fraction)
+
+        try:
+            if on_progress:
+                on_progress(f"Loading model '{model_name}' on the GPU "
+                            "(downloads it on first run)...")
+            vad = dict(_VAD_PARAMETERS) if _USE_VAD else None
+            if on_progress:
+                on_progress("Transcribing audio...")
+            raw = openvino_whisper.transcribe(audio, model_name, language, initial_prompt,
+                                              vad, piece_done)
+            segments = _collect_segments(raw, None, duration)
+            vocals_detected = bool(segments)
+            if not segments and vad is not None:
+                if on_progress:
+                    on_progress("No vocals detected; transcribing without the filter...")
+                raw = openvino_whisper.transcribe(audio, model_name, language, initial_prompt,
+                                                  None, piece_done)
+                segments = _collect_segments(raw, None, duration)
+        except Exception:
+            traceback.print_exc()
+            print("OpenVINO transcription failed; using the CPU.", file=sys.stderr)
+            return None
+        return Transcript(language=language or "", segments=segments,
+                          vocals_detected=vocals_detected)
+
+    def align(
+        self,
+        audio,
+        language: str,
+        windows: list[tuple[float, float, list[str]]],
+    ) -> list[list[tuple[float, float]] | None]:
+        """Time known words inside short windows of the audio.
+
+        Each window is ``(start, end, words)``: seconds of the recording, at
+        most ``ALIGN_WINDOW`` long, and the words sung in it, in order. Whisper
+        is not asked what it hears; it is given the words and asked when each
+        one is - the same cross-attention alignment that times the words of a
+        normal transcript, run on text it did not have to guess. Returns, per
+        window, one ``(start, end)`` per word on the recording's timeline, or
+        None where that window could not be aligned.
+        """
+        import numpy as np
+        from faster_whisper.audio import pad_or_trim
+        from faster_whisper.tokenizer import Tokenizer
+
+        results: list[list[tuple[float, float]] | None] = [None] * len(windows)
+        if not windows:
+            return results
+        waveform = _decoded(audio)
+        model = self._load(_align_model())
+        try:
+            tokenizer = Tokenizer(
+                model.hf_tokenizer,
+                model.model.is_multilingual,
+                task="transcribe",
+                language=language if model.model.is_multilingual else None,
+            )
+        except ValueError:
+            return results  # a language this model has no token for
+
+        # Every window costs one full 30 s encoder pass whatever its length,
+        # so they are encoded several at a time: one call, one batch.
+        jobs = []
+        for position, (start, end, words) in enumerate(windows):
+            if not words or end - start <= 0.1 or end - start > ALIGN_WINDOW + 1e-6:
+                continue
+            per_word = [tokenizer.encode(" " + word.strip()) for word in words]
+            if any(not tokens for tokens in per_word):
+                continue
+            chunk = waveform[int(start * _SAMPLE_RATE): int(end * _SAMPLE_RATE)]
+            features = model.feature_extractor(chunk)
+            frames = min(model.feature_extractor.nb_max_frames, features.shape[-1] - 1)
+            if frames > 0:
+                jobs.append((position, start, per_word, pad_or_trim(features[:, :frames]), frames))
+
+        for first in range(0, len(jobs), _ALIGN_BATCH):
+            batch = jobs[first:first + _ALIGN_BATCH]
+            try:
+                encoded = model.encode(np.stack([job[3] for job in batch]))
+                aligned_batch = model.model.align(
+                    encoded, tokenizer.sot_sequence,
+                    [[token for tokens in job[2] for token in tokens] for job in batch],
+                    [job[4] for job in batch], median_filter_width=7,
+                )
+            except Exception:
+                traceback.print_exc()
+                continue
+            for (position, start, per_word, _features, _frames), aligned in zip(batch, aligned_batch):
+                text_index = np.array([pair[0] for pair in aligned.alignments])
+                time_index = np.array([pair[1] for pair in aligned.alignments])
+                if text_index.size == 0:
+                    continue
+                jumps = np.pad(np.diff(text_index), (1, 0), constant_values=1).astype(bool)
+                jump_times = time_index[jumps] / model.tokens_per_second
+                bounds = np.pad(np.cumsum([len(tokens) for tokens in per_word]), (1, 0))
+                if bounds[-1] >= len(jump_times):
+                    continue
+                results[position] = [
+                    (round(start + float(jump_times[a]), 3), round(start + float(jump_times[b]), 3))
+                    for a, b in zip(bounds[:-1], bounds[1:])
+                ]
+        return results
+
     @staticmethod
-    def _start_transcription(model, audio_path: str, options: dict[str, Any]):
+    def _start_transcription(model, audio, options: dict[str, Any]):
         """Kick off decoding, batched when the runtime supports it.
 
         Batched decoding feeds several 30-second windows through the model at
@@ -350,7 +521,7 @@ class WhisperEngine:
 
                 pipeline = BatchedInferencePipeline(model)
                 return pipeline.transcribe(
-                    audio_path, batch_size=_BATCH_SIZE, **options
+                    audio, batch_size=_BATCH_SIZE, **options
                 )
             except (ImportError, TypeError, ValueError) as exc:
                 # Releases differ in what the batched pipeline accepts;
@@ -360,4 +531,4 @@ class WhisperEngine:
         # Sequential path. Cap the temperature ladder: on repetitive lyrics
         # the compression-ratio check trips constantly, and the stock ladder
         # re-decodes such windows up to six times.
-        return model.transcribe(audio_path, temperature=[0.0, 0.4], **options)
+        return model.transcribe(audio, temperature=[0.0, 0.4], **options)

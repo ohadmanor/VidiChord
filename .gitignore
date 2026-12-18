@@ -25,6 +25,8 @@ VidiChord_Files/
 backend/ffmpeg/
 backend/models/
 backend/test_run.py
+# The tuner's reference songs (backend/tools/build_reference_library.py).
+reference_library/
 
 # --- Local config (contains secrets) ---
 backend/config.json

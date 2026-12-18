@@ -60,6 +60,22 @@ class TestVocabulary:
     def test_madmom_labels(self, label, expected):
         assert vocabulary.parse_madmom_label(label) == expected
 
+    @pytest.mark.parametrize(
+        "label,expected",
+        [
+            ("A:min/b3", "Am/C"), ("G:maj/3", "G/B"), ("C:maj/5", "C/G"),
+            ("D:7", "D7"), ("F:maj7", "Fmaj7"), ("E:sus4(b7)", "Esus4"),
+            ("C:13", "C7"), ("Bb:hdim7", "Bbdim"),
+            # Unknown qualities keep their family instead of turning major.
+            ("C:min9", "Cm7"), ("C:min11", "Cm7"), ("C:minmaj9", "Cm"),
+            ("C", "C"), ("X", NO_CHORD), ("N", NO_CHORD), ("H:maj", NO_CHORD),
+            # A bass that is the root is no inversion.
+            ("C:maj/1", "C"),
+        ],
+    )
+    def test_harte_labels(self, label, expected):
+        assert vocabulary.parse_harte_label(label) == expected
+
     def test_state_space_size(self):
         # 12 roots x 9 qualities, plus the no-chord state.
         assert len(vocabulary.all_states()) == 12 * 9 + 1

@@ -50,10 +50,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from vidichord.chords import cleanup as cleanup_mod            # noqa: E402
-from vidichord.chords.fusion import FusionConfig, decode       # noqa: E402
+from vidichord.chords.fusion import FULL_VOCABULARY_ENGINES, FusionConfig, decode  # noqa: E402
 from vidichord.chords.vocabulary import split_chord, triad_of  # noqa: E402
 from vidichord.config import Settings                          # noqa: E402
 from vidichord.project import AUDIO_FILENAME                   # noqa: E402
+
+from tools import chord_metrics                                # noqa: E402
 
 # The pipeline's own staleness rules, borrowed rather than restated so the two
 # cannot drift apart. Importing this pulls in the engines, which are optional -
@@ -158,11 +160,25 @@ class Song:
 
     def chords_for(self, fusion, cleanup_config) -> list[str]:
         fused = decode(self.sources.get("librosa"), self.sources.get("essentia"),
-                       self.sources.get("madmom"), fusion, key=self.key)
+                       self.sources.get("madmom"), fusion, key=self.key,
+                       extra={name: self.sources.get(name) for name in FULL_VOCABULARY_ENGINES})
         return cleanup_mod.clean(fused, self.bar_groups, cleanup_config)
 
     def evaluate(self, fusion, cleanup_config, level: str = "majmin") -> float:
         return self.score(self.chords_for(fusion, cleanup_config), level)
+
+    def reference_labels(self) -> list[str]:
+        """The aligned reference, one label per comparison sample."""
+        return [self.ref_beats[i] for i in self.ref_idx[self.valid]]
+
+    def labels_at_samples(self, chords: list[str]) -> list[str]:
+        """Per-beat chords spread onto the same samples as the reference."""
+        return [chords[j] for j in self.beat_at[self.valid]]
+
+    def metrics(self, chords: list[str]) -> dict[str, float]:
+        """root, majmin, majmin_inv, sevenths and seg; see chord_metrics."""
+        return chord_metrics.all_scores(self.reference_labels(),
+                                        self.labels_at_samples(chords))
 
 
 def why_stale(doc: dict, folder: Path) -> str:
@@ -233,7 +249,15 @@ def load_songs(reference_path: Path, library: Path | None = None) -> list[Song]:
     return songs
 
 
-def suggest(trial):
+def suggest(trial, fusion_only: bool = False):
+    """A trial's configuration; ``fusion_only`` searches the weights alone.
+
+    The objective is blind to flicker, so a free search always switches the
+    cleanup off - a point or two of agreement for sheets that change chord on
+    every other beat. ``fusion_only`` holds cleanup and the key prior at their
+    shipped values and fits the engine and transition weights to them, which
+    are the values that get adopted anyway.
+    """
     fusion = FusionConfig()
     e = fusion.emission_weights
     t = fusion.transition_probabilities
@@ -241,6 +265,8 @@ def suggest(trial):
     e.librosa_match = trial.suggest_float("librosa_match", 0.05, 0.99)
     e.essentia_match = trial.suggest_float("essentia_match", 0.05, 0.99)
     e.madmom_match = trial.suggest_float("madmom_match", 0.05, 0.99)
+    e.chordia_match = trial.suggest_float("chordia_match", 0.05, 0.99)
+    e.btc_match = trial.suggest_float("btc_match", 0.05, 0.99)
     e.none_state_bias = trial.suggest_float("none_state_bias", 0.05, 0.99)
     t.self_transition = trial.suggest_float("self_transition", 0.30, 0.999)
     t.same_root_diff_quality = trial.suggest_float("same_root_diff_quality",
@@ -248,6 +274,8 @@ def suggest(trial):
     t.circle_of_fifths_dist_1 = trial.suggest_float("cof1", 1e-3, 0.95, log=True)
     t.circle_of_fifths_dist_2 = trial.suggest_float("cof2", 1e-3, 0.95, log=True)
     t.unrelated_chord = trial.suggest_float("unrelated", 1e-5, 0.2, log=True)
+    if fusion_only:
+        return fusion, cleanup_mod.CleanupConfig()
     k.enabled = trial.suggest_categorical("key_prior_enabled", [True, False])
     k.diatonic = trial.suggest_float("diatonic", 0.5, 1.0)
     k.same_root = trial.suggest_float("same_root", 0.05, 1.0)
@@ -274,17 +302,87 @@ def report(songs, fusion, cleanup_config, label: str) -> None:
           f"{np.mean(changes):11.2f} {np.mean(short):11.1%}")
 
 
+def metrics_report(songs: list[Song], estimates: dict[str, object]) -> None:
+    """Print every chord_metrics score for each way of getting chords.
+
+    ``estimates`` maps a label to a function from a song to its per-beat
+    chords, or None where that song has none (an engine it was not run with).
+    The first entry is the baseline the sign tests compare against.
+    """
+    names = list(estimates)
+    table = {name: {} for name in names}
+    for song in songs:
+        for name in names:
+            chords = estimates[name](song)
+            if chords is not None:
+                table[name][song.name] = song.metrics(chords)
+
+    print(f"\n{'song':40} " + " ".join(f"{n[:10]:>10}" for n in names))
+    print("majmin per song")
+    print("-" * (41 + 11 * len(names)))
+    for song in songs:
+        cells = []
+        for name in names:
+            value = table[name].get(song.name, {}).get("majmin")
+            cells.append(f"{value:10.1%}" if value is not None else f"{'-':>10}")
+        print(f"{song.name[:40]:40} " + " ".join(cells))
+
+    levels = (*chord_metrics.LEVELS, "seg")
+    print(f"\n{'mean over songs':24} " + " ".join(f"{lv:>10}" for lv in levels)
+          + f" {'majmin he':>10} {'n':>3}")
+    print("-" * (25 + 11 * (len(levels) + 1) + 4))
+    for name in names:
+        rows = table[name]
+        means = [np.nanmean([m[lv] for m in rows.values()]) if rows else float("nan")
+                 for lv in levels]
+        hebrew = [m["majmin"] for song_name, m in rows.items()
+                  if chord_metrics.is_hebrew(song_name)]
+        he = np.nanmean(hebrew) if hebrew else float("nan")
+        print(f"{name[:24]:24} " + " ".join(f"{v:10.1%}" for v in means)
+              + f" {he:10.1%} {len(rows):3d}")
+
+    baseline = names[0]
+    print(f"\npaired sign test against {baseline!r} (songs better / worse, p):")
+    for name in names[1:]:
+        shared = [s for s in table[name] if s in table[baseline]]
+        if not shared:
+            continue
+        parts = []
+        for level in ("majmin", "sevenths", "seg"):
+            a = [table[baseline][s][level] for s in shared]
+            b = [table[name][s][level] for s in shared]
+            wins, losses, p = chord_metrics.sign_test(a, b)
+            parts.append(f"{level} {wins}/{losses} p={p:.2f}")
+        print(f"  {name[:24]:24} " + "   ".join(parts))
+
+
+def default_estimates(songs: list[Song], base_fusion, base_cleanup) -> dict[str, object]:
+    """Stored sheet, a re-fuse with the given config, and each engine alone."""
+    estimates: dict[str, object] = {
+        "stored": lambda song: song.stored,
+        "re-fused": lambda song: song.chords_for(base_fusion, base_cleanup),
+    }
+    for engine in sorted({e for song in songs for e in song.sources}):
+        estimates[engine] = (lambda e: lambda song: song.sources.get(e))(engine)
+    return estimates
+
+
 def main() -> None:
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("reference", type=Path, help="reference.json")
     parser.add_argument("--trials", type=int, default=500)
     parser.add_argument("--library", type=Path, default=None)
+    parser.add_argument("--fusion-only", action="store_true",
+                        help="search engine and transition weights only, with cleanup and "
+                             "the key prior held at their defaults")
     parser.add_argument("--report", action="store_true",
                         help="also print noise metrics for default vs tuned")
+    parser.add_argument("--metrics", action="store_true",
+                        help="print root/majmin/majmin_inv/sevenths/seg for the stored "
+                             "sheets, a re-fuse and each engine alone; with --trials 0 "
+                             "this is all it does")
     args = parser.parse_args()
-
-    import optuna
 
     songs = load_songs(args.reference, args.library)
     base_fusion, base_cleanup = FusionConfig(), cleanup_mod.CleanupConfig()
@@ -299,6 +397,13 @@ def main() -> None:
     for song in songs:
         if song.fit < MIN_FIT:
             print(f"\nexcluded, reference would not align: {song.name}")
+
+    if args.metrics:
+        metrics_report(usable, default_estimates(usable, base_fusion, base_cleanup))
+    if args.trials <= 0:
+        return
+
+    import optuna
 
     holdout = usable[::3]
     train = [s for s in usable if s not in holdout]
@@ -319,10 +424,11 @@ def main() -> None:
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     study = optuna.create_study(direction="maximize",
                                 sampler=optuna.samplers.TPESampler(seed=7))
-    study.optimize(lambda t: float(np.mean([s.evaluate(*suggest(t)) for s in train])),
-                   n_trials=args.trials)
+    study.optimize(
+        lambda t: float(np.mean([s.evaluate(*suggest(t, args.fusion_only)) for s in train])),
+        n_trials=args.trials)
 
-    fusion, cleanup_config = suggest(study.best_trial)
+    fusion, cleanup_config = suggest(study.best_trial, args.fusion_only)
     print()
     for label, group in (("train", train), ("holdout", holdout), ("all", usable)):
         if not group:
@@ -331,6 +437,13 @@ def main() -> None:
         after = np.mean([s.evaluate(fusion, cleanup_config) for s in group])
         print(f"{label:>8}: {before:.1%} -> {after:.1%} "
               f"({(after - before) * 100:+.1f} pts, n={len(group)})")
+
+    if args.metrics:
+        metrics_report(usable, {
+            "default": lambda song: song.chords_for(base_fusion, base_cleanup),
+            "tuned": lambda song: song.chords_for(fusion, cleanup_config),
+            "tuned, default cleanup": lambda song: song.chords_for(fusion, base_cleanup),
+        })
 
     if args.report:
         print(f"\n{'config':28} {'majmin':>8} {'changes/bar':>11} {'short runs':>11}")

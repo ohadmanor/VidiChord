@@ -23,6 +23,8 @@ import math
 import os
 import subprocess
 import sys
+import threading
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -57,6 +59,29 @@ _ENCODERS = (
 #: Frames per write when feeding the encoder, so a five-minute stem is not
 #: copied into one 100 MB block of bytes.
 _PIPE_FRAMES = 1 << 18
+
+#: Fraction of each window shared with the next, cross-faded on merge.
+#: Demucs defaults to 0.25; at 0.1 there are about a sixth fewer windows to
+#: run. Measured on a 60 s clip of a Hebrew song (CPU, 13 threads, three
+#: alternating pairs): 15% faster at the median, every pair faster. The stems
+#: differ from 0.25's by about 20 dB SDR, and the transcription of the vocal
+#: kept all 37 words - two spelled differently, onsets 0.03 s apart on
+#: average and 0.28 s at most, inside Whisper's own timing error.
+DEFAULT_OVERLAP = 0.1
+
+#: The separator last built, keyed by what it was built with, so the model is
+#: loaded once per session instead of once per song.
+_SEPARATORS: dict[tuple, object] = {}
+_SEPARATOR_LOCK = threading.Lock()
+
+
+def _overlap() -> float:
+    """Window overlap: VIDICHORD_DEMUCS_OVERLAP if it parses, else the default."""
+    try:
+        value = float(_env("VIDICHORD_DEMUCS_OVERLAP", str(DEFAULT_OVERLAP)))
+    except ValueError:
+        return DEFAULT_OVERLAP
+    return value if 0.0 <= value < 1.0 else DEFAULT_OVERLAP
 
 
 def _env(name: str, default: str = "") -> str:
@@ -230,6 +255,43 @@ def _encode(
     return False
 
 
+def _openvino_wanted(device: str) -> bool:
+    """Whether to run the network on an Intel GPU through OpenVINO.
+
+    By default only when torch would otherwise run on the CPU: a CUDA GPU is
+    faster still. ``VIDICHORD_DEMUCS_BACKEND=openvino`` asks regardless,
+    ``torch`` never.
+    """
+    from . import openvino_demucs
+
+    mode = openvino_demucs.mode()
+    if mode == "torch" or (mode == "auto" and device != "cpu"):
+        return False
+    if not openvino_demucs.available():
+        if mode == "openvino":
+            print(f"OpenVINO {openvino_demucs.device()} unavailable; separating on torch.",
+                  file=sys.stderr)
+        return False
+    return True
+
+
+def _onto_openvino(separator, arguments: dict, report: ReportFn | None):
+    """``separator`` with its network on OpenVINO, or a fresh torch one if that fails."""
+    import demucs.api
+
+    from . import openvino_demucs
+
+    try:
+        if report:
+            report("Preparing the GPU model (a minute, first run only)...", 1.5)
+        openvino_demucs.install(separator)
+        return separator
+    except Exception:
+        traceback.print_exc()
+        print("OpenVINO separation unavailable; separating on torch.", file=sys.stderr)
+        return demucs.api.Separator(**arguments)
+
+
 def _ffmpeg_binary() -> Path:
     """The ffmpeg the app already uses, fetching it if this is the first run."""
     from ..pipeline.stage1_audio import ensure_ffmpeg
@@ -266,14 +328,7 @@ def separate(
     # then fights the audio server for them.
     torch.set_num_threads(int_env("VIDICHORD_DEMUCS_THREADS", max(1, (os.cpu_count() or 4) - 1)))
 
-    if report:
-        report(f"Loading the {name} model (downloads it on first run)...", 1.0)
-
-    arguments: dict = {
-        "model": name,
-        "device": device,
-        "callback": _progress_callback(report),
-    }
+    arguments: dict = {"model": name, "device": device}
     segment = int_env("VIDICHORD_DEMUCS_SEGMENT", 0, minimum=0)
     if segment:
         # Shorter segments trade speed for peak memory; htdemucs caps at 7.8s.
@@ -282,11 +337,30 @@ def separate(
     if jobs:
         arguments["jobs"] = jobs
 
-    separator = demucs.api.Separator(**arguments)
+    # Held for the whole separation: the progress callback and overlap are
+    # settings of the shared separator, and two songs separating at once
+    # would only fight over the same cores anyway.
+    with _SEPARATOR_LOCK:
+        gpu = _openvino_wanted(device)
+        key = tuple(sorted(arguments.items())) + (("openvino", gpu),)
+        separator = _SEPARATORS.get(key)
+        if separator is None:
+            if report:
+                report(f"Loading the {name} model (downloads it on first run)...", 1.0)
+            _SEPARATORS.clear()
+            separator = demucs.api.Separator(**arguments)
+            if gpu:
+                separator = _onto_openvino(separator, arguments, report)
+            _SEPARATORS[key] = separator
+        separator.update_parameter(callback=_progress_callback(report), overlap=_overlap())
 
-    if report:
-        report("Separating stems...", 2.0)
-    _origin, parts = separator.separate_audio_file(Path(audio_path))
+        if report:
+            report("Separating stems...", 2.0)
+        try:
+            _origin, parts = separator.separate_audio_file(Path(audio_path))
+        finally:
+            # Do not keep this song's job alive through the cached separator.
+            separator.update_parameter(callback=None)
 
     sample_rate = int(getattr(separator, "samplerate", 44100))
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -338,6 +412,6 @@ def separate(
             files=files,
         )
     finally:
-        del parts, separator
+        del parts
         if device.startswith("cuda") and torch.cuda.is_available():
             torch.cuda.empty_cache()

@@ -898,7 +898,7 @@
           @if (showAdvanced) {
             <div class="advanced">
               <p class="muted small">
-                These affect how the three engines are combined. Change them, then use
+                These affect how the chord engines are combined. Change them, then use
                 "Re-run chords" on a song to hear the difference.
               </p>
 
@@ -910,6 +910,10 @@
                   <input type="number" name="essentiaWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.essentia_match" /></label>
                 <label class="field"><span>madmom</span>
                   <input type="number" name="madmomWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.madmom_match" /></label>
+                <label class="field"><span>lv-chordia</span>
+                  <input type="number" name="chordiaWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.chordia_match" /></label>
+                <label class="field"><span>BTC</span>
+                  <input type="number" name="btcWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.btc_match" /></label>
                 <label class="field"><span>Silence bias</span>
                   <input type="number" name="noneBiasWeight" step="0.01" min="0" max="1" [(ngModel)]="fusion.emission_weights.none_state_bias" /></label>
               </div>

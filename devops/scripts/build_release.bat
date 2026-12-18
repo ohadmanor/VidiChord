@@ -3,8 +3,8 @@ REM ==========================================================================
 REM  VidiChord - set up, build, and package the Windows executable.
 REM
 REM  Produces release\VidiChord-<version>-win64.exe: one self-contained file
-REM  holding the Angular app, ffmpeg, the Essentia binaries, the madmom models,
-REM  Demucs with PyTorch for stem separation, and every Python dependency. The
+REM  holding the Angular app, ffmpeg, the madmom models, Demucs with PyTorch
+REM  for stem separation, OpenVINO for Intel GPUs, and every Python dependency. The
 REM  machine it runs on needs no Python and no
 REM  installs - but it does need a JavaScript engine to download from YouTube,
 REM  which is a separate program and cannot be bundled. See the closing banner.
@@ -106,14 +106,14 @@ if exist "%SCRATCH%" set /p YTDLPVER=<"%SCRATCH%"
 echo yt-dlp     : %YTDLPVER%
 
 REM madmom needs Python 3.12 or older. Its absence is not an error - it costs
-REM downbeat tracking and one of the three chord engines. See README.md.
+REM the beat grid's decoder and one of the four chord engines. See README.md.
 "%PY%" -c "import madmom.features.downbeats" 2>nul
 if errorlevel 1 goto no_madmom
-echo madmom     : present, three chord engines will be bundled
+echo madmom     : present, all four chord engines will be bundled
 goto preflight_done
 :no_madmom
-echo madmom     : MISSING - the release will estimate bar lines and fuse two
-echo              chord engines instead of three. Re-run on Python 3.12 with a
+echo madmom     : MISSING - the release will take beats from the Beat This network's raw
+echo              peaks and fuse three chord engines instead of four. Re-run on Python 3.12 with a
 echo              C compiler to get it, or accept the reduced build.
 :preflight_done
 
@@ -388,8 +388,8 @@ REM --- shared -----------------------------------------------------------------
 REM Create backend\.venv and install everything into it. Idempotent: an
 REM existing environment is reused, and --reinstall discards it first.
 REM
-REM Prefers Python 3.12, then 3.11: madmom - which supplies downbeat tracking
-REM and one of the three chord engines - cannot be built on 3.13 or newer. The
+REM Prefers Python 3.12, then 3.11: madmom - which supplies the beat grid's
+REM decoder and one of the four chord engines - cannot be built on 3.13 or newer. The
 REM app runs without it, in a reduced mode. See README.md.
 if "%REINSTALL%"=="1" if exist "%ROOT%\backend\.venv" (
     echo Discarding the existing backend\.venv.
@@ -472,13 +472,13 @@ if errorlevel 1 (
     echo Build Tools are missing. Install them with:
     echo   winget install Microsoft.VisualStudio.2022.BuildTools --override "--quiet --wait --add Microsoft.VisualStudio.Workload.VCTools"
     echo.
-    echo VidiChord still builds: bar lines are estimated rather than tracked,
-    echo and chords are fused from two engines instead of three.
+    echo VidiChord still builds: beats come from the Beat This network's raw peaks,
+    echo and chords are fused from three engines instead of four.
     goto madmom_done
 )
 
 :madmom_ready
-echo madmom is available: downbeat tracking and all three chord engines.
+echo madmom is available: the beat grid's decoder and all four chord engines.
 :madmom_done
 goto :eof
 

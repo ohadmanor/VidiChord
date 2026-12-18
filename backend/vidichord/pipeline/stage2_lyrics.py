@@ -27,10 +27,12 @@ two in step.
 from __future__ import annotations
 
 import json
+import os
 import re
 
 from ..lyrics import align as align_mod
 from ..lyrics import providers, structure
+from ..lyrics import timing as timing_mod
 from ..lyrics.normalize import normalize_word
 from ..lyrics import whisper_engine
 from ..lyrics.whisper_engine import WhisperEngine
@@ -361,63 +363,41 @@ def _tokenise(lines: list[str]) -> tuple[list[str], list[tuple[int, int, str]]]:
     return keys, positions
 
 
-def _interpolate_missing(times: list[float | None], fallback_end: float) -> list[float]:
-    """Fill gaps in a monotonic time series by even spacing."""
-    known = [index for index, value in enumerate(times) if value is not None]
-    if not known:
-        step = fallback_end / max(1, len(times))
-        return [index * step for index in range(len(times))]
+def _lrc_word_times(
+    lines: list[str],
+    positions: list[tuple[int, int, str]],
+    lrc_times: list[float] | None,
+    lrc_words: list[list[tuple[str, float]]] | None,
+) -> list[float | None]:
+    """An LRC time per lyric word, where LRClib had one.
 
-    filled: list[float] = [0.0] * len(times)
-    for index, value in enumerate(times):
-        if value is not None:
-            filled[index] = value
+    Word-synced lyrics time every word of a line whose words line up one for
+    one with the lyric's; otherwise a line's LRC time belongs to its first
+    word only.
+    """
+    times: list[float | None] = [None] * len(positions)
+    first_of_line: dict[int, int] = {}
+    words_of_line: dict[int, list[int]] = {}
+    for index, (line_index, _offset, _token) in enumerate(positions):
+        first_of_line.setdefault(line_index, index)
+        words_of_line.setdefault(line_index, []).append(index)
 
-    # Before the first known value: spread evenly between 0 and first known.
-    if known[0] > 0:
-        first_known = filled[known[0]]
-        lead_start = max(0.0, first_known - known[0] * 0.45) if first_known > 0 else 0.0
-        step = (first_known - lead_start) / known[0] if first_known > lead_start else 0.0
-        for index in range(known[0]):
-            filled[index] = lead_start + index * step
-
-    # Between known values.
-    for left, right in zip(known, known[1:]):
-        gap = right - left
-        if gap > 1:
-            step = (filled[right] - filled[left]) / gap
-            for offset in range(1, gap):
-                filled[left + offset] = filled[left] + offset * step
-
-    # After the last known value.
-    tail_start = filled[known[-1]]
-    remaining = len(times) - known[-1] - 1
-    if remaining > 0:
-        room = max(0.0, fallback_end - tail_start)
-        step = room / remaining if room > 0 else 0.2
-        for offset in range(1, remaining + 1):
-            val = tail_start + offset * step
-            filled[known[-1] + offset] = min(fallback_end, val) if fallback_end > tail_start else val
-    return filled
-
-
-def _retime_words_to_span(words: list[Word], target_start: float, target_end: float) -> None:
-    """Shift/rescale line words when authoritative LRC line timings override Whisper."""
-    if not words:
-        return
-    span = max(0.1, target_end - target_start)
-    orig_start = words[0].start
-    orig_span = max(0.0, words[-1].end - orig_start)
-    if orig_span <= 1e-6:
-        step = span / len(words)
-        for i, word in enumerate(words):
-            word.start = target_start + i * step
-            word.end = word.start + step
-        return
-    scale = span / orig_span
-    for word in words:
-        word.start = target_start + (word.start - orig_start) * scale
-        word.end = max(word.start, target_start + (word.end - orig_start) * scale)
+    usable_words = lrc_words is not None and len(lrc_words) == len(lines)
+    for line_index in range(len(lines)):
+        indices = words_of_line.get(line_index, [])
+        if not indices:
+            continue
+        if usable_words:
+            synced = [
+                start for text, start in lrc_words[line_index] if normalize_word(text)
+            ]
+            if len(synced) == len(indices):
+                for index, start in zip(indices, synced):
+                    times[index] = start
+                continue
+        if lrc_times is not None and line_index < len(lrc_times):
+            times[first_of_line[line_index]] = lrc_times[line_index]
+    return times
 
 
 def _build_lines(
@@ -425,58 +405,57 @@ def _build_lines(
     raw_words: list[align_mod.TimedWord],
     duration: float,
     lrc_times: list[float] | None,
-) -> list[LyricLine]:
-    """Attach timings to every lyric line and word."""
-    keys, positions = _tokenise(lines)
+    lrc_words: list[list[tuple[str, float]]] | None = None,
+    aligner: timing_mod.Aligner | None = None,
+) -> tuple[list[LyricLine], timing_mod.Report]:
+    """Attach timings to every lyric line and word.
 
-    starts: list[float | None] = [None] * len(keys)
-    ends: list[float | None] = [None] * len(keys)
+    The words Whisper heard come first; LRClib's times, shifted onto this
+    recording, fill what they can; forced alignment times what is left inside
+    each gap; and only then is a gap shared out by word length. See
+    vidichord.lyrics.timing for the grades of evidence and why that order.
+    """
+    keys, positions = _tokenise(lines)
+    timings = [timing_mod.Timing() for _ in keys]
+    report = timing_mod.Report()
 
     if keys and raw_words:
         matches = align_mod.align(raw_words, keys)
         for index, raw_index in enumerate(matches):
             if raw_index is not None:
-                starts[index] = raw_words[raw_index].start
-                ends[index] = raw_words[raw_index].end
+                heard = raw_words[raw_index]
+                timings[index] = timing_mod.Timing(heard.start, heard.end, timing_mod.HEARD)
+
+    if lrc_times is not None or lrc_words is not None:
+        timing_mod.apply_lrc(
+            timings, _lrc_word_times(lines, positions, lrc_times, lrc_words), report
+        )
 
     horizon = duration or (raw_words[-1].end if raw_words else float(len(keys)))
-    word_starts = _interpolate_missing(starts, horizon)
-    word_ends = _interpolate_missing(ends, horizon)
+    tokens = [token for _line, _offset, token in positions]
+    timing_mod.align_gaps(timings, [_alignable(token) for token in tokens], aligner, horizon)
+    timing_mod.estimate(timings, [len(key) + 2 for key in keys], horizon)
+    same_line = [a[0] == b[0] for a, b in zip(positions, positions[1:])]
+    timing_mod.close_ends(timings, same_line)
 
-    # Group words back onto their lines.
     per_line: list[list[Word]] = [[] for _ in lines]
-    for index, (line_index, offset, token) in enumerate(positions):
-        start = word_starts[index]
-        end = max(word_ends[index], start)
+    for (line_index, offset, token), timed in zip(positions, timings):
+        start = float(timed.start or 0.0)
         per_line[line_index].append(
-            Word(text=token, start=start, end=end, offset=offset)
+            Word(text=token, start=start, end=max(float(timed.end or start), start),
+                 offset=offset, timing=timed.how)
         )
 
     built: list[LyricLine] = []
     for index, text in enumerate(lines):
         words = per_line[index]
-        used_lrc = lrc_times is not None and index < len(lrc_times)
-        if used_lrc:
-            start = lrc_times[index]
-            if built and start < built[-1].time:
-                start = built[-1].time
-            next_lrc = (
-                lrc_times[index + 1]
-                if index + 1 < len(lrc_times) and lrc_times[index + 1] > start
-                else start + _TRAILING_LINE_SECONDS
-            )
-            end = min(next_lrc, start + _TRAILING_LINE_SECONDS)
-            _retime_words_to_span(words, start, end)
-        elif words:
-            start = words[0].start
-            end = words[-1].end
+        if words:
+            start, end = words[0].start, words[-1].end
         elif built:
             start = built[-1].end
             end = start + _TRAILING_LINE_SECONDS
         else:
-            start = 0.0
-            end = start + _TRAILING_LINE_SECONDS
-
+            start, end = 0.0, _TRAILING_LINE_SECONDS
         built.append(
             LyricLine(index=index, time=start, end=max(end, start), text=text, words=words)
         )
@@ -497,7 +476,27 @@ def _build_lines(
         if duration:
             built[-1].end = max(built[-1].time, min(built[-1].end, duration))
 
-    return built
+    return built, report
+
+
+_ALIGN_STRIP = re.compile(r"[^\w'\u05F3\u05F4\u05BE-]+")
+
+
+def _alignable(token: str) -> str:
+    """A lyric token as Whisper should be shown it: the word, not its commas."""
+    return _ALIGN_STRIP.sub("", token).strip("-'")
+
+
+def _timing_summary(lines: list[LyricLine]) -> str:
+    """"Timed 121 words: 101 heard, 12 aligned, 8 estimated." for the log."""
+    counts: dict[str, int] = {}
+    for line in lines:
+        for word in line.words:
+            counts[word.timing] = counts.get(word.timing, 0) + 1
+    total = sum(counts.values())
+    order = (timing_mod.HEARD, timing_mod.LRC, timing_mod.ALIGNED, timing_mod.ESTIMATED)
+    parts = [f"{counts[how]} {'from LRClib' if how == timing_mod.LRC else how}" for how in order if counts.get(how)]
+    return f"Timed {total} words: {', '.join(parts)}." if total else ""
 
 
 def _lrc_line_times(lrc: str, lines_or_count: list[str] | int) -> list[float] | None:
@@ -516,6 +515,33 @@ def _lrc_line_times(lrc: str, lines_or_count: list[str] | int) -> list[float] | 
             if normalize_line(entries[0][1]) != normalize_line(lines_or_count[0]):
                 return None
     return [seconds for seconds, _text in entries[:line_count]]
+
+
+def _aligner(context: StageContext, language: str) -> timing_mod.Aligner | None:
+    """Forced alignment of known words, against the audio Whisper heard.
+
+    The same input as the transcription - the separated vocal when there is
+    one - on the small model that detected the language (see
+    ``whisper_engine._align_model``). None switches alignment off:
+    VIDICHORD_ALIGN=0, or no language to load a model for.
+    """
+    if os.environ.get("VIDICHORD_ALIGN", "1").strip() == "0" or not language:
+        return None
+    audio_path, _kind = _transcription_input(context)
+
+    def align(windows: list[tuple[float, float, list[str]]]):
+        count = sum(len(words) for _start, _end, words in windows)
+        context.report(f"Aligning {count} words the transcript missed...", 85.0)
+        try:
+            return WhisperEngine().align(audio_path, language, windows)
+        except Exception:
+            # Alignment refines; it must never be why lyrics fail.
+            import traceback
+
+            traceback.print_exc()
+            return [None] * len(windows)
+
+    return align
 
 
 # ---------------------------------------------------------------------------
@@ -632,6 +658,7 @@ def run(context: StageContext) -> None:
 
     official: str | None = None
     lrc: str | None = None
+    lrc_words: list[list[tuple[str, float]]] | None = None
     lyrics_source = LyricsSource.RAW
 
     if choice == "manual":
@@ -646,6 +673,7 @@ def run(context: StageContext) -> None:
         if match is not None:
             official = match.lyrics
             lrc = match.synced_lyrics
+            lrc_words = match.word_lines
             lyrics_source = match.source
             # The provider's title is the song's, without whatever the
             # uploader added to name their own video - so it is the better of
@@ -697,7 +725,25 @@ def run(context: StageContext) -> None:
 
     context.report(f"Timing {len(lines)} lines...", 75.0)
     lrc_times = _lrc_line_times(lrc, lines) if lrc else None
-    built = _build_lines(lines, raw_words, source.duration, lrc_times)
+    built, timing_report = _build_lines(
+        lines, raw_words, source.duration, lrc_times, lrc_words,
+        aligner=_aligner(context, language),
+    )
+    if timing_report.lrc_rejected:
+        context.report(
+            "The synced lyrics are timed for another edit of the song; "
+            "timing from the audio instead.",
+            None,
+        )
+    elif timing_report.lrc_offset:
+        context.report(
+            f"Shifted the synced lyrics by {timing_report.lrc_offset:+.1f} s "
+            "to fit this recording.",
+            None,
+        )
+    summary = _timing_summary(built)
+    if summary:
+        context.report(summary, 95.0)
 
     for line in built:
         section = next(

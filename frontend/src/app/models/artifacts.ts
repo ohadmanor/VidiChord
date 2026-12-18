@@ -305,6 +305,9 @@ export interface FusionConfig {
     essentia_match: number;
     librosa_match: number;
     madmom_match: number;
+    /** Large-vocabulary engines; they vote for sevenths, sus chords and bass notes too. */
+    chordia_match: number;
+    btc_match: number;
     none_state_bias: number;
   };
   transition_probabilities: {
@@ -334,8 +337,10 @@ export const DEFAULT_FUSION: FusionConfig = {
   emission_weights: {
     essentia_match: 0.05,
     librosa_match: 0.05,
-    madmom_match: 0.73,
-    none_state_bias: 0.47,
+    madmom_match: 0.4,
+    chordia_match: 0.95,
+    btc_match: 0.9,
+    none_state_bias: 0.9,
   },
   transition_probabilities: {
     self_transition: 0.7,

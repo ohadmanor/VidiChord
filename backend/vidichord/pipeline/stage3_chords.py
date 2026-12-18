@@ -34,8 +34,9 @@ import numpy as np
 
 from ..chords import beats as beats_mod
 from ..chords import cleanup as cleanup_mod
-from ..chords import engines
-from ..chords.fusion import FusionConfig, decode
+from ..chords import btc_engine, chordia_engine, engines
+from ..chords.fusion import FULL_VOCABULARY_ENGINES, FusionConfig, decode
+from ..chords.vocabulary import key_from_chords, parse_harte_label
 from ..config import ESSENTIA_BIN
 from ..models import Bar, Beat, ChordsDoc, SourceDoc, StemsDoc
 from ..project import audio_fingerprint
@@ -86,11 +87,21 @@ def _essentia_frames(
     return engines.smooth_essentia_frames(list(labels)), key
 
 
+def reads_stems() -> bool:
+    """Whether this stage reads anything stage 5 writes.
+
+    Only the opt-in bass stem does. Without it the stage depends on stage 1
+    alone, which is what lets the job manager run it alongside separation and
+    transcription instead of after them.
+    """
+    return os.environ.get("VIDICHORD_CHORDS_USE_BASS_STEM", "").strip() in ("1", "true", "yes")
+
+
 def _load_bass_stem(
     context: StageContext, fingerprint: str
 ) -> tuple[np.ndarray | None, float | None]:
     """Optional Demucs bass stem for slash-chord detection when opted in."""
-    if os.environ.get("VIDICHORD_CHORDS_USE_BASS_STEM", "").strip() not in ("1", "true", "yes"):
+    if not reads_stems():
         return None, None
     stems = context.project.read_optional(StemsDoc)
     if stems is None or not stems.separated or stems.audio_fingerprint != fingerprint:
@@ -131,6 +142,25 @@ def _madmom_raw_segments(
         return engines.madmom_segments_parallel(y_44k)
     except Exception as exc:
         context.report(f"madmom chord engine unavailable: {exc}", None)
+        return None
+
+
+#: The large-vocabulary engines, by the name their labels are stored under.
+#: Each reports Harte-labelled segments that need no beat grid, so they run
+#: alongside beat tracking like madmom's chord recogniser does.
+_FULL_VOCABULARY = {"chordia": chordia_engine, "btc": btc_engine}
+
+
+def _full_vocabulary_segments(
+    name: str, y_native: np.ndarray, sr_native: float, context: StageContext
+) -> list[tuple[float, float, str]] | None:
+    engine = _FULL_VOCABULARY[name]
+    if not engine.available():
+        return None
+    try:
+        return engine.segments(y_native, sr_native)
+    except Exception as exc:
+        context.report(f"{name} chord engine unavailable: {exc}", None)
         return None
 
 
@@ -180,6 +210,7 @@ def _fuse_and_clean(
         labels.get("madmom"),
         config,
         key=key,
+        extra={name: labels.get(name) for name in FULL_VOCABULARY_ENGINES},
     )
     before = cleanup_mod.measure(fused, bars=len(bar_groups))
     cleaned = cleanup_mod.clean(fused, bar_groups, cleanup_config)
@@ -190,7 +221,32 @@ def _fuse_and_clean(
 
 #: Bump when any engine's output for the same audio can change (algorithm,
 #: sample rate, model), so re-runs stop trusting predictions it stored.
-ENGINE_VERSION = 1
+#: 2: Beat This! grids, lv-chordia and BTC votes, Essentia off, key from chords.
+ENGINE_VERSION = 2
+
+#: Engines whose chords the key is read from, in order of trust.
+_KEY_ENGINES = ("chordia", "btc", "madmom")
+
+
+def _essentia_enabled() -> bool:
+    """Whether to run Essentia: ``VIDICHORD_ESSENTIA=1``, and the binary is there.
+
+    Off by default. On the 15 reference songs, with lv-chordia and BTC voting,
+    leaving it out changed no score (79.6% major/minor either way), and it
+    cost 27 s of CPU per song. Its key, the one thing nothing else supplied,
+    now comes from the chords (:func:`_song_key`), which named the right key
+    on every song where the two disagreed and the key is known.
+    """
+    return os.environ.get("VIDICHORD_ESSENTIA", "").strip() == "1" and ESSENTIA_BIN.is_file()
+
+
+def _song_key(labels: dict[str, list[str]], essentia_key: str = "") -> str:
+    """The key the trained engines' chords belong to; else Essentia's, else librosa's."""
+    voters = [labels[name] for name in _KEY_ENGINES if name in labels]
+    key = key_from_chords([label for votes in voters for label in votes])
+    if not key:
+        key = essentia_key or key_from_chords(labels.get("librosa", []))
+    return key
 
 
 def _stored_engine_labels(bars: list[Bar]) -> dict[str, list[str]] | None:
@@ -218,10 +274,16 @@ def _available_engines() -> set[str]:
     from ..chords._madmom_compat import madmom
 
     names = {"librosa"}
-    if ESSENTIA_BIN.is_file():
+    if _essentia_enabled():
         names.add("essentia")
     if madmom is not None:
         names.add("madmom")
+    # "ready", where an engine has it: weights that download on first use
+    # count only once they are here (see btc_engine.ready).
+    names.update(
+        name for name, engine in _FULL_VOCABULARY.items()
+        if getattr(engine, "ready", engine.available)()
+    )
     return names
 
 
@@ -299,8 +361,10 @@ def run(context: StageContext) -> None:
     # the librosa features are GIL-releasing FFT work. Beat tracking keeps the
     # main thread; the rest overlaps it. Essentia reads the file itself, so it
     # starts before the in-memory audio is even decoded.
-    with ThreadPoolExecutor(max_workers=3, thread_name_prefix="chords") as pool:
-        essentia_future = pool.submit(_essentia_frames, audio_path, context)
+    with ThreadPoolExecutor(max_workers=3 + len(_FULL_VOCABULARY), thread_name_prefix="chords") as pool:
+        essentia_future = (
+            pool.submit(_essentia_frames, audio_path, context) if _essentia_enabled() else None
+        )
 
         context.report("Loading audio...", 5.0)
         y_native, sr_native, y_44k, duration = _load_audio(audio_path)
@@ -313,6 +377,10 @@ def run(context: StageContext) -> None:
         librosa_future = pool.submit(
             _librosa_features, y_native, sr_native, context, bass_y, bass_sr
         )
+        full_futures = {
+            name: pool.submit(_full_vocabulary_segments, name, y_native, sr_native, context)
+            for name in _FULL_VOCABULARY
+        }
 
         context.report("Tracking beats and downbeats...", 15.0)
         grid = beats_mod.track(y_44k, y_native, sr_native, duration)
@@ -326,7 +394,10 @@ def run(context: StageContext) -> None:
         context.report("Collecting chord engines...", 55.0)
         features = librosa_future.result()
         madmom_segments = madmom_future.result()
-        essentia_frames, key = essentia_future.result()
+        full_segments = {name: future.result() for name, future in full_futures.items()}
+        essentia_frames, essentia_key = (
+            essentia_future.result() if essentia_future is not None else (None, "")
+        )
 
     librosa_labels = (
         engines.librosa_beat_chords(features, intervals) if features is not None else None
@@ -353,8 +424,12 @@ def run(context: StageContext) -> None:
         )
         if labels is not None
     }
+    for name, segments in full_segments.items():
+        if segments is not None:
+            available[name] = engines.map_segments_to_beats(segments, intervals, parse_harte_label)
     if not available:
         raise RuntimeError("Every chord engine failed; see the log for details")
+    key = _song_key(available, essentia_key)
     context.report(f"Fusing {', '.join(available)}...", 82.0)
 
     cleaned, after = _fuse_and_clean(
