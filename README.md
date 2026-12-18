@@ -39,7 +39,7 @@ and re-run stage 3 without transcribing the song again.
   │               noise cleanup                      │
   ├──────────────────────────────────────────────────┤
   │ 4. Sheet      find passages with no singing      │
-  │               place chords over syllables        │──▶ 04_sheet.json
+  │               chords over words, on changes only │──▶ 04_sheet.json
   │               render bar charts for instrumentals│    sheet.txt
   └──────────────────────────────────────────────────┘
 ```

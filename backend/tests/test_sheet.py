@@ -1,8 +1,9 @@
 """Sheet assembly: chord placement, instrumental detection and export.
 
-Two user requirements live here: chords must sit over the right syllables in
-both text directions, and stretches with no singing must be written as bar
-charts rather than as chords floating over nothing.
+Three user requirements live here: chords must sit over the right words in
+both text directions, a chord is written only where it changes, and stretches
+with no singing must be written as bar charts rather than as chords floating
+over nothing.
 """
 
 import json
@@ -198,6 +199,74 @@ class TestChordLayout:
         assert row.index("E7") == width - text.index("הטוב") - len("E7")
         assert row.index("Dm") == width - text.index("ידידי") - len("Dm")
 
+    def test_a_change_just_before_a_word_goes_over_that_word(self):
+        """Changes sit on the beat while sung words are timed a little late, so
+        a change near the end of one word belongs to the word that follows."""
+        text = "Hello darkness my old friend"
+        words = self.line_words(
+            text,
+            [("Hello", 0.0, 0.4), ("darkness", 0.5, 1.2),
+             ("my", 1.2, 1.4), ("old", 1.6, 1.8), ("friend", 2.0, 2.5)],
+        )
+        row = render_chord_row(
+            text, words, [TimedChord("Am", 1.0)], start=0.0, end=3.0,
+        )
+        assert row.index("Am") == text.index("my")
+
+    def test_a_change_during_a_word_goes_over_its_start(self):
+        text = "Hello darkness my old friend"
+        words = self.line_words(
+            text,
+            [("Hello", 0.0, 0.4), ("darkness", 0.5, 1.5),
+             ("my", 2.0, 2.2), ("old", 2.4, 2.6), ("friend", 2.8, 3.2)],
+        )
+        row = render_chord_row(
+            text, words, [TimedChord("Am", 1.1)], start=0.0, end=3.5,
+        )
+        assert row.index("Am") == text.index("darkness")
+
+    def test_a_second_change_on_one_word_moves_to_the_next_word(self):
+        text = "before the evening closes"
+        timings = [("before", 0.0, 0.5), ("the", 0.5, 0.8),
+                   ("evening", 0.8, 2.0), ("closes", 2.6, 3.0)]
+        words = self.line_words(text, timings)
+        row = render_chord_row(
+            text, words, [TimedChord("Dm", 0.85), TimedChord("Bb", 1.6)],
+            start=0.0, end=3.5,
+        )
+        assert row.index("Dm") == text.index("evening")
+        assert row.index("Bb") == text.index("closes")
+
+        # Unless the next word has a change of its own.
+        row = render_chord_row(
+            text, words,
+            [TimedChord("Dm", 0.85), TimedChord("Bb", 1.6), TimedChord("C", 2.6)],
+            start=0.0, end=3.5,
+        )
+        assert row.index("C") == text.index("closes")
+        assert text.index("evening") < row.index("Bb") < text.index("closes")
+
+    def test_a_held_chord_is_written_only_where_it_fits_before_the_first_change(self):
+        text = "Hello darkness my old friend"
+        words = self.line_words(
+            text,
+            [("Hello", 0.0, 0.4), ("darkness", 0.5, 1.0),
+             ("my", 1.2, 1.4), ("old", 1.6, 1.8), ("friend", 2.0, 2.5)],
+        )
+        row = render_chord_row(
+            text, words, [TimedChord("Am", 1.2)], start=0.0, end=3.0, held="G",
+        )
+        assert row.startswith("G ") and row.index("Am") == text.index("my")
+
+        # A change on the first word replaces it.
+        row = render_chord_row(
+            text, words, [TimedChord("Am", 0.0)], start=0.0, end=3.0, held="G",
+        )
+        assert "G" not in row and row.startswith("Am")
+
+        # With nothing changing, the held chord is the whole row.
+        assert render_chord_row(text, words, [], start=0.0, end=3.0, held="G") == "G"
+
     def test_no_chords_gives_an_empty_row(self):
         assert render_chord_row("anything", [], [], start=0.0, end=1.0) == ""
 
@@ -236,6 +305,91 @@ class TestSheetBuild:
         # break away from the intro instead, and the second follows straight on.
         assert [b.starts_section for b in lyric_blocks] == [True, False]
         assert "Verse 1" not in export.render_text(sheet)
+        # C never changes after the intro's bar chart shows it, so no lyric
+        # line writes it again.
+        assert [b.chord_line for b in lyric_blocks] == ["", ""]
+
+    @staticmethod
+    def timed_line(index: int, section: int, start: float, end: float,
+                   timings: list[tuple[str, float, float]]) -> LyricLine:
+        text = " ".join(token for token, _, _ in timings)
+        words, cursor = [], 0
+        for token, word_start, word_end in timings:
+            offset = text.index(token, cursor)
+            cursor = offset + len(token)
+            words.append(Word(text=token, start=word_start, end=word_end, offset=offset))
+        return LyricLine(index=index, section_index=section, time=start, end=end,
+                         text=text, words=words)
+
+    def test_a_chord_is_written_only_where_it_changes(self):
+        """The user's rule: a chord held across a line break - even into a new
+        section - is not repeated at the start of the next line."""
+        from vidichord.models import ChordsDoc
+
+        bars = [
+            make_bar(0, 0.0, ["C"] * 4),
+            make_bar(1, 2.0, ["C"] * 4),
+            make_bar(2, 4.0, ["C", "C", "G", "G"]),
+        ]
+        lyrics = LyricsDoc(lines=[
+            self.timed_line(0, 0, 0.0, 2.0, [("one", 0.0, 0.8), ("two", 1.0, 1.8)]),
+            self.timed_line(1, 1, 2.0, 4.0, [("three", 2.0, 2.8), ("four", 3.0, 3.8)]),
+            self.timed_line(2, 1, 4.0, 6.0, [("five", 4.0, 4.8), ("six", 5.0, 5.8)]),
+        ])
+
+        sheet = build(lyrics, ChordsDoc(bars=bars))
+
+        rows = [b.chord_line for b in sheet.blocks if isinstance(b, LyricBlock)]
+        assert rows[0] == "C"
+        assert rows[1] == ""
+        assert rows[2].strip() == "G" and rows[2].index("G") == len("five ")
+
+    def test_a_change_just_before_a_line_opens_that_line(self):
+        """Not tacked onto the end of the line before, past its last word."""
+        from vidichord.models import ChordsDoc
+
+        bars = [make_bar(0, 0.0, ["C"] * 4), make_bar(1, 2.0, ["C", "C", "C", "G"])]
+        lyrics = LyricsDoc(lines=[
+            self.timed_line(0, 0, 0.0, 3.8, [("one", 0.0, 1.0), ("two", 2.0, 3.4)]),
+            self.timed_line(1, 0, 3.8, 6.0, [("three", 3.8, 4.5), ("four", 4.6, 5.0)]),
+        ])
+
+        sheet = build(lyrics, ChordsDoc(bars=bars))
+
+        rows = [b.chord_line for b in sheet.blocks if isinstance(b, LyricBlock)]
+        assert rows == ["C", "G"]
+
+    def pause_song(self, second_section: int):
+        """Two lines with a pause between them that neither line's span covers,
+        and F then G changing during it, nearer the first line than the second."""
+        from vidichord.models import ChordsDoc
+
+        bars = [
+            make_bar(0, 0.0, ["C"] * 4),
+            make_bar(1, 2.0, ["F", "G", "G", "G"]),
+            make_bar(2, 4.0, ["G"] * 4),
+        ]
+        lyrics = LyricsDoc(lines=[
+            self.timed_line(0, 0, 0.0, 2.0, [("one", 0.0, 0.8), ("two", 1.0, 2.0)]),
+            self.timed_line(1, second_section, 4.0, 6.0,
+                            [("three", 4.0, 4.8), ("four", 5.0, 5.8)]),
+        ])
+        sheet = build(lyrics, ChordsDoc(bars=bars))
+        return [b.chord_line for b in sheet.blocks if isinstance(b, LyricBlock)]
+
+    def test_changes_in_a_pause_between_lines_are_never_lost(self):
+        rows = self.pause_song(second_section=0)
+        # Written after the line they follow, in order; the next line opens
+        # on G, which the reader has just seen, so it is not repeated.
+        assert rows[0].split() == ["C", "F", "G"]
+        assert rows[0].index("F") >= len("one two")
+        assert rows[1] == ""
+
+    def test_changes_in_the_pause_before_a_section_open_it(self):
+        """Not left trailing the line before the blank line."""
+        rows = self.pause_song(second_section=1)
+        assert rows[0] == "C"
+        assert rows[1].split() == ["F", "G"] and rows[1].startswith("F")
 
     def test_every_lyric_line_appears_even_without_chords(self):
         from vidichord.models import ChordsDoc

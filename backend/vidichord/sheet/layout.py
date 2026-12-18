@@ -1,10 +1,12 @@
 """Place chords above lyrics as a monospace text row.
 
-A chord belongs over the syllable it lands on, so its column is found by
-interpolating between the known times of the words either side of it. Word
-timings come from stage 2, where the transcript's timings have already been
-transferred onto the official lyric words, so a word's character offset is
-known exactly rather than guessed by searching the text.
+A chord is written over the start of the word it belongs to - see
+:func:`word_for` for which word that is. Only a change that falls in a gap with
+no word near it is placed by time instead, by interpolating between the known
+times of the words either side of it. Word timings come from stage 2, where the
+transcript's timings have already been transferred onto the official lyric
+words, so a word's character offset is known exactly rather than guessed by
+searching the text.
 
 Right-to-left text needs the columns mirrored. The lyric row is rendered by the
 browser with ``dir="rtl"``, which reverses it visually, so the chord row - which
@@ -24,8 +26,19 @@ from ..models import Word
 #: chords played after the last word are not all crushed onto the line end.
 _COLUMNS_PER_SECOND = 3.0
 
+#: The most trailing time given room. A long pause after a line - before a
+#: solo, say - would otherwise push its chords far off the side of the page.
+_MAX_TRAILING_SECONDS = 4.0
+
 #: How long a lyric line is assumed to last when nothing follows it.
 _DEFAULT_LINE_SECONDS = 5.0
+
+#: How far ahead of a word a chord change may land and still be written over
+#: that word. Changes sit on the beat grid while sung words are timed a little
+#: late: on a Hebrew ballad the change led the word it belongs to by 0.05-0.3 s
+#: in nearly every bar, so it read as the tail end of the word before. Allow
+#: much more and a change made during a held note jumps ahead to the next word.
+SNAP_LEAD_SECONDS = 0.35
 
 
 def _visual_len(text: str) -> int:
@@ -62,6 +75,83 @@ def _word_offset(text: str, word: Word, cursor: int) -> int:
     return found if found >= 0 else cursor
 
 
+def _word_spans(text: str, words: Sequence[Word]) -> list[tuple[int, int] | None]:
+    """Visual columns each word starts and ends at; ``None`` for an empty word."""
+    spans: list[tuple[int, int] | None] = []
+    cursor = 0
+    for word in words:
+        if not word.text:
+            spans.append(None)
+            continue
+        offset = _word_offset(text, word, cursor)
+        finish = offset + len(word.text)
+        spans.append((_visual_offset(text, offset), _visual_offset(text, finish)))
+        cursor = finish
+    return spans
+
+
+def word_for(words: Sequence[Word], time: float) -> int | None:
+    """Index of the word a chord change at ``time`` is written over.
+
+    That is the next word if it starts within :data:`SNAP_LEAD_SECONDS`, and
+    otherwise the word being sung at that moment. ``None`` means the change
+    falls in a gap with no word close enough to own it. ``words`` must be in
+    singing order; they may span several lines.
+    """
+    current: int | None = None
+    for index, word in enumerate(words):
+        if not word.text:
+            continue
+        if word.start > time:
+            return index if word.start - time <= SNAP_LEAD_SECONDS else current
+        if time < word.end:
+            current = index
+    return current
+
+
+def pause_word(
+    words: Sequence[Word],
+    time: float,
+    targeted: set[int],
+    opens_section: frozenset[int] = frozenset(),
+) -> int | None:
+    """The word a change made in a pause between words is written beside.
+
+    Normally the word sung last before the pause, and the change goes after it.
+    The next word instead, and the change goes over it, when that word is not
+    in ``targeted`` - the words other changes are already written over - and
+    is either nearer in time or in ``opens_section``: a chord is not left
+    trailing the line before a section break. ``None`` only with no words.
+    """
+    previous = max(
+        (i for i, word in enumerate(words) if word.text and word.end <= time),
+        key=lambda i: words[i].end,
+        default=None,
+    )
+    following = min(
+        (i for i, word in enumerate(words) if word.text and word.start > time),
+        key=lambda i: words[i].start,
+        default=None,
+    )
+    if following is not None and following not in targeted and (
+        previous is None
+        or following in opens_section
+        or words[following].start - time < time - words[previous].end
+    ):
+        return following
+    return previous if previous is not None else following
+
+
+def _next_word(spans: Sequence[tuple[int, int] | None], index: int | None) -> int | None:
+    """Index of the first non-empty word after ``index``, if there is one."""
+    if index is None:
+        return None
+    for following in range(index + 1, len(spans)):
+        if spans[following] is not None:
+            return following
+    return None
+
+
 def build_anchors(
     text: str, words: Sequence[Word], start: float, end: float
 ) -> list[_Anchor]:
@@ -72,22 +162,16 @@ def build_anchors(
     """
     anchors: list[_Anchor] = [_Anchor(start, 0)]
 
-    cursor = 0
     last_time = start
-    for word in words:
-        if not word.text:
+    for word, span in zip(words, _word_spans(text, words)):
+        if span is None:
             continue
-        offset = _word_offset(text, word, cursor)
-        col_start = _visual_offset(text, offset)
-        anchors.append(_Anchor(word.start, col_start))
-        finish = offset + len(word.text)
-        col_end = _visual_offset(text, finish)
-        anchors.append(_Anchor(max(word.end, word.start), col_end))
-        cursor = finish
+        anchors.append(_Anchor(word.start, span[0]))
+        anchors.append(_Anchor(max(word.end, word.start), span[1]))
         last_time = max(word.end, word.start)
 
     # Reserve columns for any time left over after the final word.
-    trailing = max(0.0, end - last_time)
+    trailing = min(max(0.0, end - last_time), _MAX_TRAILING_SECONDS)
     anchors.append(_Anchor(end, _visual_len(text) + int(trailing * _COLUMNS_PER_SECOND)))
 
     cleaned: list[_Anchor] = [anchors[0]]
@@ -129,23 +213,66 @@ def render_chord_row(
     start: float,
     end: float | None = None,
     rtl: bool = False,
+    held: str | None = None,
 ) -> str:
     """Build the monospace chord row that sits above ``text``.
 
-    Returns an empty string when no chords fall on this line.
+    ``chords`` are the changes this line writes. ``held`` is a chord already
+    sounding as the line begins that should be written again over its start;
+    it is left out if a change lands there, or so soon after that it would
+    push that change off its word.
+
+    Returns an empty string when there is nothing to write on this line.
     """
-    if not chords:
+    if not chords and not held:
         return ""
 
     finish = end if end is not None and end > start else start + _DEFAULT_LINE_SECONDS
     anchors = build_anchors(text, words, start, finish)
+    spans = _word_spans(text, words)
 
     # Resolve collisions in chronological (logical) order first so RTL
     # mirroring never reverses adjacent chords on short or dense lines.
-    raw_placements = [
-        (column_for(anchors, chord.time), chord.chord)
-        for chord in sorted(chords, key=lambda c: c.time)
-    ]
+    ordered = sorted(chords, key=lambda c: c.time)
+    targets = [word_for(words, chord.time) for chord in ordered]
+    # A change in a pause goes over the next word when that is the nearer one
+    # and nothing else is written there; otherwise its time places it.
+    targeted = {index for index in targets if index is not None}
+    from_pause: set[int] = set()
+    for position, chord in enumerate(ordered):
+        if targets[position] is None:
+            index = pause_word(words, chord.time, targeted)
+            if index is not None and words[index].start > chord.time:
+                targets[position] = index
+                from_pause.add(position)
+    # Each word is written with the first change that belongs to it.
+    owner: dict[int, int] = {}
+    for position, index in enumerate(targets):
+        if index is not None:
+            owner.setdefault(index, position)
+    claimed = set(owner)
+
+    raw_placements: list[tuple[int, str]] = []
+    for position, (chord, index) in enumerate(zip(ordered, targets)):
+        if index is not None and owner[index] == position:
+            column = spans[index][0]
+        elif position in from_pause:
+            column = column_for(anchors, chord.time)
+        else:
+            # A second change on a word moves on to the next word, unless that
+            # one has a change of its own. Failing that, or in a gap with no
+            # word near, only the time says where it goes.
+            following = _next_word(spans, index)
+            if following is not None and following not in claimed:
+                claimed.add(following)
+                column = spans[following][0]
+            else:
+                column = column_for(anchors, chord.time)
+        raw_placements.append((column, chord.chord))
+
+    if held and (not raw_placements or raw_placements[0][0] > len(held)):
+        raw_placements.insert(0, (0, held))
+
     resolved: list[tuple[int, str]] = []
     cursor = 0
     for column, chord in raw_placements:
