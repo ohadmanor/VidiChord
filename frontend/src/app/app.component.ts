@@ -69,6 +69,7 @@ import {
   SheetDoc,
   SongDetail,
   SongSummary,
+  SourceDoc,
   STAGE_INITIALS,
   STAGE_ORDER,
   StageName,
@@ -78,10 +79,14 @@ import {
 import { ApiService } from './services/api.service';
 import { AudioService } from './services/audio.service';
 import {
+  cleanSongbookTitle,
   displayChord,
   prefersFlatsForKey,
   renderChordPro,
   renderSheetText,
+  renderSongbookRawText,
+  songbookBpm,
+  songbookYoutubeUrl,
   transposeKey,
 } from './utils/chords';
 
@@ -203,6 +208,7 @@ export class AppComponent implements OnInit, OnDestroy {
   get sheet(): SheetDoc | null { return this._sheet(); }
   set sheet(value: SheetDoc | null) { this._sheet.set(value); }
 
+  source: SourceDoc | null = null;
   stems: StemsDoc | null = null;
   peaks: number[] = [];
   showMixer = false;
@@ -743,7 +749,12 @@ export class AppComponent implements OnInit, OnDestroy {
 
   downloadSheet(format: 'txt' | 'cho' | 'json'): void {
     if (!this.sheet) return;
-    const base = [this.displayTitle, this.displayArtist]
+    const rawArtist = this.sheet.artist || this.source?.artist || '';
+    const cleanedTitle = cleanSongbookTitle(
+      this.sheet.title || this.source?.title || this.displayTitle,
+      rawArtist,
+    );
+    const base = [format === 'json' ? cleanedTitle : this.displayTitle, this.displayArtist]
       .filter(Boolean)
       .join(' - ')
       .replace(/[<>:"/\\|?*]+/g, '_') || 'vidichord-sheet';
@@ -756,15 +767,22 @@ export class AppComponent implements OnInit, OnDestroy {
       content = renderChordPro(this.sheet, this.transpose, this.capo, this.effectiveFlats);
     } else {
       mime = 'application/json;charset=utf-8';
-      content = JSON.stringify({
-        title: this.sheet.title,
-        artist: this.sheet.artist,
+      const bpm = songbookBpm(this.sheet.bpm);
+      const youtubeUrl = songbookYoutubeUrl(this.source);
+      const payload: Record<string, unknown> = {
+        title: cleanedTitle,
+        artist: rawArtist,
         key: this.displayedKey,
-        bpm: this.sheet.bpm,
-        capo: this.capo,
-        text: renderSheetText(this.sheet, this.transpose, this.capo, this.effectiveFlats),
-        chordpro: renderChordPro(this.sheet, this.transpose, this.capo, this.effectiveFlats),
-      }, null, 2);
+      };
+      if (bpm !== undefined) payload['bpm'] = bpm;
+      payload['isRTL'] = Boolean(this.sheet.is_rtl);
+      if (youtubeUrl) payload['youtubeUrl'] = youtubeUrl;
+      payload['capo'] = this.capo;
+      payload['rawText'] = renderSongbookRawText(this.sheet, this.transpose, this.capo, this.effectiveFlats);
+      payload['text'] = renderSheetText(this.sheet, this.transpose, this.capo, this.effectiveFlats);
+      payload['chordpro'] = renderChordPro(this.sheet, this.transpose, this.capo, this.effectiveFlats);
+      payload['modifiedByUser'] = true;
+      content = JSON.stringify(payload, null, 2);
     }
 
     const blob = new Blob([content], { type: mime });
@@ -1161,14 +1179,16 @@ export class AppComponent implements OnInit, OnDestroy {
 
     try {
       this.songId = songId;
-      const [detail, lyrics, chords, sheet] = await Promise.all([
+      const [detail, source, lyrics, chords, sheet] = await Promise.all([
         this.api.getSong(songId).catch(() => null),
+        this.api.getSource(songId).catch(() => null),
         this.api.getLyrics(songId).catch(() => null),
         this.api.getChords(songId).catch(() => null),
         this.api.getSheet(songId).catch(() => null),
       ]);
       if (token !== this.songLoadToken) return;
 
+      this.source = source;
       this.lyrics = lyrics;
       this.chords = chords;
       this.sheet = sheet;

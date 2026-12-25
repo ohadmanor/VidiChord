@@ -472,7 +472,7 @@ class TestExport:
         assert [p.name for p in (tmp_path / "sheets").iterdir()] == ["Test Song - Test Artist.json"]
 
     def test_anything_unexpected_still_answers_in_words(self, client, app_and_library, monkeypatch):
-        def broken(folder, sheet, song_id):
+        def broken(folder, sheet, song_id, **kwargs):
             raise ValueError("something odd")
 
         monkeypatch.setattr(export, "write_export", broken)
@@ -495,6 +495,40 @@ class TestExport:
         written = Path(response.json()["path"])
         assert written.is_file()
         assert json.loads(written.read_text(encoding="utf-8"))["title"] == title
+
+    def test_export_includes_cleaned_title_bpm_and_youtube_url(
+        self, client, app_and_library
+    ):
+        _app, _library, project = app_and_library
+        project.write(
+            SourceDoc(
+                kind="youtube",
+                url="https://www.youtube.com/watch?v=pGhwBFYtn1s&list=RDpGhwBFYtn1s",
+                video_id="pGhwBFYtn1s",
+                title="Wake Me Up When September Ends (Official Audio)",
+                artist="Green Day",
+            )
+        )
+        project.write(
+            SheetDoc(
+                title="Green Day - Wake Me Up When September Ends (Official Audio)",
+                artist="Green Day",
+                key="G major",
+                bpm=103.45,
+                blocks=[_LINE],
+            )
+        )
+
+        response = client.post(f"/api/songs/{SONG_ID}/export")
+        assert response.status_code == 200, response.json()
+        assert response.json()["filename"] == "Wake Me Up When September Ends - Green Day.json"
+
+        payload = json.loads(Path(response.json()["path"]).read_text(encoding="utf-8"))
+        assert payload["title"] == "Wake Me Up When September Ends"
+        assert payload["artist"] == "Green Day"
+        assert payload["key"] == "G"
+        assert payload["bpm"] == 103
+        assert payload["youtubeUrl"] == "https://www.youtube.com/watch?v=pGhwBFYtn1s"
 
 
 class TestConfig:

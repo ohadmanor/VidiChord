@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -28,7 +29,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from ..models import InstrumentalBlock, LyricBlock, SheetDoc
+from ..models import InstrumentalBlock, LyricBlock, SheetDoc, SourceDoc
 
 #: Characters Windows forbids in a filename.
 _ILLEGAL = re.compile(r'[\\/*?:"<>|]')
@@ -171,6 +172,116 @@ _SHARP = {"Db": "C#", "Eb": "D#", "Gb": "F#", "Ab": "G#", "Bb": "A#",
           "Cb": "B", "Fb": "E", "E#": "F", "B#": "C"}
 _KEY = re.compile(r"^\s*([A-Ga-g])([#b]?)\s*(.*)$")
 
+#: YouTube / upload annotations that describe the video rather than the song.
+_UPLOAD_NOISE = (
+    r"official\b[^)\]]*"
+    r"|(?:music\s+|lyric\s+|lyrics\s+|audio\s+|video\s+)?(?:video|audio|lyrics?|visualizer|clip)"
+    r"|(?:with|w/)\s+lyrics?"
+    r"|(?:full\s+)?(?:hd|hq|4k|8k|1080p|720p|audio\s+only)"
+    r"|(?:prod\.?\s*by|produced\s+by)\b[^)\]]*"
+    r"|ה?קליפ(?:\s+ה?רשמי|\s+מילים)?"
+    r"|ה?אודיו(?:\s+ה?רשמי)?"
+    r"|ה?שיר\s+ה?רשמי"
+    r"|וידאו(?:\s+קליפ)?"
+    r"|(?:עם\s+)?מילים"
+)
+_BRACKET_NOISE = re.compile(rf"\s*[(\[]\s*(?:{_UPLOAD_NOISE})\s*[)\]]", re.IGNORECASE)
+_TRAILING_DASH_NOISE = re.compile(
+    rf"\s*[-–—]\s*(?:{_UPLOAD_NOISE})\s*$", re.IGNORECASE
+)
+_TRAILING_PIPE = re.compile(r"\s+\|\s*\S.*$")
+
+#: Songbook's tempo editor accepts whole-number BPM in this range.
+_MIN_BPM = 40
+_MAX_BPM = 250
+
+_YOUTUBE_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_YOUTUBE_HOST = re.compile(
+    r"^https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)/",
+    re.IGNORECASE,
+)
+
+
+def songbook_title(title: str | None, artist: str | None = None) -> str:
+    """Clean a song title for songbook: strip duplicated artist prefix and upload tags.
+
+    Video titles and lyric-provider hits often carry the artist a second time
+    ("Green Day - Wake Me Up When September Ends (Official Audio)") or video
+    annotations ("לחיות | הקליפ הרשמי", "מסתובב - קליפ"). Songbook stores
+    artist in its own field, so stripping both keeps the title and filename
+    clean without touching parentheticals that belong to the song itself.
+    """
+    raw = _text(title).strip(" ")
+    if not raw:
+        return ""
+
+    cleaned = raw
+    artist_clean = _WHITESPACE.sub(" ", _text(artist)).strip()
+    if artist_clean and artist_clean.lower() != "unknown":
+        artist_pat = r"\s+".join(re.escape(part) for part in artist_clean.split())
+        stripped = re.sub(
+            rf"^{artist_pat}\s*[-–—:|]\s*", "", cleaned, count=1, flags=re.IGNORECASE
+        ).strip(" ")
+        if stripped:
+            cleaned = stripped
+
+    pipe_stripped = _TRAILING_PIPE.sub("", cleaned).strip(" ")
+    if pipe_stripped:
+        cleaned = pipe_stripped
+
+    while True:
+        updated = _BRACKET_NOISE.sub("", cleaned)
+        updated = _TRAILING_DASH_NOISE.sub("", updated)
+        if updated == cleaned:
+            break
+        updated = re.sub(r" {2,}", " ", updated).strip(" ").rstrip("-–—:|").strip(" ")
+        if not updated:
+            break
+        cleaned = updated
+
+    return cleaned or raw
+
+
+def songbook_bpm(bpm: float | int | None) -> int | None:
+    """A tempo as songbook takes it: whole-number BPM in 40..250, or None."""
+    if bpm is None:
+        return None
+    try:
+        value = float(bpm)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    rounded = int(round(value))
+    if not (_MIN_BPM <= rounded <= _MAX_BPM):
+        return None
+    return rounded
+
+
+def songbook_youtube_url(source: SourceDoc | None) -> str:
+    """Canonical YouTube watch URL for songbook's play-along dock, or empty."""
+    if source is None or source.kind != "youtube":
+        return ""
+    video_id = _text(source.video_id).strip()
+    if _YOUTUBE_ID.match(video_id):
+        return f"https://www.youtube.com/watch?v={video_id}"
+    url = _text(source.url).strip()
+    if _YOUTUBE_HOST.match(url):
+        return url
+    return ""
+
+
+def _resolved_names(
+    sheet: SheetDoc, source: SourceDoc | None = None
+) -> tuple[str, str]:
+    """Cleaned ``(title, artist)`` for a sheet, falling back to ``source``."""
+    artist = _text(sheet.artist).strip() or (
+        _text(source.artist).strip() if source is not None else ""
+    )
+    raw_title = sheet.title or (source.title if source is not None else "")
+    title = songbook_title(raw_title, artist)
+    return title, artist
+
 
 def songbook_key(key: str | None) -> str:
     """A key as songbook's key field takes it: "Ab major" -> "G#", "E minor" -> "Em".
@@ -192,22 +303,37 @@ def songbook_key(key: str | None) -> str:
 
 
 def songbook_payload(
-    sheet: SheetDoc, raw_text: str | None = None, song_id: str = ""
+    sheet: SheetDoc,
+    raw_text: str | None = None,
+    song_id: str = "",
+    *,
+    source: SourceDoc | None = None,
+    youtube_url: str | None = None,
 ) -> dict[str, Any]:
     """Build the JSON document songbook expects for one song."""
-    return {
-        "id": songbook_id(song_id or f"{sheet.title} - {sheet.artist}"),
-        "title": _text(sheet.title),
-        "artist": _text(sheet.artist),
+    title, artist = _resolved_names(sheet, source)
+    payload: dict[str, Any] = {
+        "id": songbook_id(song_id or f"{title} - {artist}"),
+        "title": title,
+        "artist": artist,
         "key": songbook_key(sheet.key),
-        "isRTL": bool(sheet.is_rtl),
-        "rawText": _text(raw_text if raw_text is not None else render_text(sheet)),
-        "modifiedByUser": True,
-        SONG_ID_FIELD: song_id,
     }
+    bpm = songbook_bpm(sheet.bpm)
+    if bpm is not None:
+        payload["bpm"] = bpm
+    payload["isRTL"] = bool(sheet.is_rtl)
+    yt = _text(youtube_url).strip() if youtube_url is not None else songbook_youtube_url(source)
+    if yt:
+        payload["youtubeUrl"] = yt
+    payload["rawText"] = _text(raw_text if raw_text is not None else render_text(sheet))
+    payload["modifiedByUser"] = True
+    payload[SONG_ID_FIELD] = song_id
+    return payload
 
 
-def _belongs_to(path: Path, sheet: SheetDoc, song_id: str) -> bool:
+def _belongs_to(
+    path: Path, sheet: SheetDoc, song_id: str, source: SourceDoc | None = None
+) -> bool:
     """Whether the file at ``path`` is this song's own earlier export.
 
     Ours if it carries this song's id. A file with no id at all is how every
@@ -234,14 +360,17 @@ def _belongs_to(path: Path, sheet: SheetDoc, song_id: str) -> bool:
         return False
     if SONG_ID_FIELD in data:
         return data[SONG_ID_FIELD] == song_id
+    title, artist = _resolved_names(sheet, source)
     return (
         "rawText" in data
-        and data.get("title") == sheet.title
-        and data.get("artist") == sheet.artist
+        and data.get("title") in (sheet.title, title)
+        and data.get("artist") in (sheet.artist, artist)
     )
 
 
-def export_path(folder: Path, sheet: SheetDoc, song_id: str) -> Path:
+def export_path(
+    folder: Path, sheet: SheetDoc, song_id: str, *, source: SourceDoc | None = None
+) -> Path:
     """Where this song's export goes in ``folder``.
 
     Its own earlier export if there is one under its name; otherwise the
@@ -249,13 +378,14 @@ def export_path(folder: Path, sheet: SheetDoc, song_id: str) -> Path:
     clean to the same name, and Windows compares names without case - is
     never written over.
     """
-    stem = safe_stem(sheet.title, sheet.artist, song_id)
+    title, artist = _resolved_names(sheet, source)
+    stem = safe_stem(title, artist, song_id)
     for n in range(1, _MAX_VARIANTS + 1):
         candidate = folder / (f"{stem}{_SUFFIX}" if n == 1 else f"{stem} ({n}){_SUFFIX}")
         # A folder of that name is as taken as another song's file.
         if candidate.is_dir():
             continue
-        if not candidate.exists() or _belongs_to(candidate, sheet, song_id):
+        if not candidate.exists() or _belongs_to(candidate, sheet, song_id, source):
             return candidate
     raise ExportError(
         f'There are already {_MAX_VARIANTS} songs named "{stem}" in {folder}. '
@@ -273,7 +403,9 @@ class ExportError(Exception):
     """An export that could not be written, in words worth showing the user."""
 
 
-def write_export(folder: Path, sheet: SheetDoc, song_id: str) -> Path:
+def write_export(
+    folder: Path, sheet: SheetDoc, song_id: str, *, source: SourceDoc | None = None
+) -> Path:
     """Write ``sheet`` into ``folder`` for songbook, and return the file.
 
     Raises :class:`ExportError`, with the reason in plain words, when it
@@ -292,10 +424,14 @@ def write_export(folder: Path, sheet: SheetDoc, song_id: str) -> Path:
     if not folder.is_dir():
         raise ExportError(f"The songbook folder {folder} is not a folder. Choose another in Settings.")
 
-    data = json.dumps(songbook_payload(sheet, song_id=song_id), indent=2, ensure_ascii=False)
+    data = json.dumps(
+        songbook_payload(sheet, song_id=song_id, source=source),
+        indent=2,
+        ensure_ascii=False,
+    )
 
     with _write_lock:
-        destination = export_path(folder, sheet, song_id)
+        destination = export_path(folder, sheet, song_id, source=source)
 
         # A temporary file beside it, swapped in once it is complete: a
         # failure part-way - a full disk, a file locked by another program -

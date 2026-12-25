@@ -552,18 +552,106 @@ class TestExport:
         assert "broken" in payload["rawText"]
 
     def test_payload_shape_matches_songbook(self):
-        from vidichord.models import SheetDoc
+        from vidichord.models import SheetDoc, SourceDoc
 
-        sheet = SheetDoc(title="T", artist="A", key="G major", is_rtl=True)
-        payload = export.songbook_payload(sheet)
-        assert payload["title"] == "T"
-        assert payload["isRTL"] is True
+        sheet = SheetDoc(
+            title="Green Day - Wake Me Up When September Ends (Official Audio)",
+            artist="Green Day",
+            key="G major",
+            bpm=103.45,
+            is_rtl=False,
+        )
+        source = SourceDoc(
+            kind="youtube",
+            url="https://www.youtube.com/watch?v=pGhwBFYtn1s&list=RDpGhwBFYtn1s",
+            video_id="pGhwBFYtn1s",
+        )
+        payload = export.songbook_payload(sheet, source=source)
+        assert payload["title"] == "Wake Me Up When September Ends"
+        assert payload["artist"] == "Green Day"
+        assert payload["key"] == "G"
+        assert payload["bpm"] == 103
+        assert payload["isRTL"] is False
+        assert payload["youtubeUrl"] == "https://www.youtube.com/watch?v=pGhwBFYtn1s"
         assert payload["modifiedByUser"] is True
         assert "rawText" in payload
+
+    def test_payload_omits_invalid_bpm_and_local_source_url(self):
+        from vidichord.models import SheetDoc, SourceDoc
+
+        sheet = SheetDoc(title="T", artist="A", key="G major", bpm=0.0, is_rtl=True)
+        source = SourceDoc(kind="local", url=r"C:\music\song.mp3")
+        payload = export.songbook_payload(sheet, source=source)
+        assert "bpm" not in payload
+        assert "youtubeUrl" not in payload
+        assert payload["isRTL"] is True
 
 
 class TestSongbookFile:
     """What songbook does with the file, not only whether it is written."""
+
+    @pytest.mark.parametrize(
+        "title,artist,expected",
+        [
+            (
+                "Green Day - Wake Me Up When September Ends (Official Audio)",
+                "Green Day",
+                "Wake Me Up When September Ends",
+            ),
+            (
+                "Nothing Compares 2 U (Official Music Video) [HD]",
+                "Sinéad O'Connor",
+                "Nothing Compares 2 U",
+            ),
+            (
+                "מזל שאתה פה (Prod. by Shchori & Ariel)",
+                "מיקה משה",
+                "מזל שאתה פה",
+            ),
+            ("לחיות | הקליפ הרשמי", "רמי קלינשטיין וקרן פלס", "לחיות"),
+            ("מסתובב - קליפ", "אביב גפן ומתי כספי", "מסתובב"),
+            ("Don't You (Forget About Me)", "Simple Minds", "Don't You (Forget About Me)"),
+            ("Hotel California (Acoustic)", "Eagles", "Hotel California (Acoustic)"),
+            ("Audio", "Artist", "Audio"),
+        ],
+    )
+    def test_the_title_is_cleaned_for_songbook(self, title, artist, expected):
+        assert export.songbook_title(title, artist) == expected
+
+    @pytest.mark.parametrize(
+        "bpm,expected",
+        [
+            (103.45, 103),
+            (83.6, 84),
+            (40.0, 40),
+            (250.0, 250),
+            (0.0, None),
+            (-10.0, None),
+            (39.0, None),
+            (251.0, None),
+            (float("nan"), None),
+            (None, None),
+        ],
+    )
+    def test_the_bpm_is_rounded_and_bounded_for_songbook(self, bpm, expected):
+        assert export.songbook_bpm(bpm) == expected
+
+    def test_the_youtube_url_is_canonical_and_local_files_have_none(self):
+        from vidichord.models import SourceDoc
+
+        yt_with_id = SourceDoc(
+            kind="youtube",
+            url="https://www.youtube.com/watch?v=bXjJPe-XgVA&list=RDbXjJPe-XgVA&start_radio=1",
+            video_id="bXjJPe-XgVA",
+        )
+        assert export.songbook_youtube_url(yt_with_id) == "https://www.youtube.com/watch?v=bXjJPe-XgVA"
+
+        yt_url_only = SourceDoc(kind="youtube", url="https://youtu.be/bXjJPe-XgVA")
+        assert export.songbook_youtube_url(yt_url_only) == "https://youtu.be/bXjJPe-XgVA"
+
+        local = SourceDoc(kind="local", url=r"C:\songs\demo.wav")
+        assert export.songbook_youtube_url(local) == ""
+        assert export.songbook_youtube_url(None) == ""
 
     @pytest.mark.parametrize(
         "key,expected",

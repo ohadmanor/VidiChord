@@ -1,4 +1,4 @@
-import { Bar, Beat, NO_CHORD, SheetDoc } from '../models/artifacts';
+import { Bar, Beat, NO_CHORD, SheetDoc, SourceDoc } from '../models/artifacts';
 
 export const SHARP_NOTES = [
   'C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B',
@@ -249,6 +249,97 @@ export function findWeakestBar(bars: Bar[], key: string): number | null {
     }
   }
   return worstIndex;
+}
+
+const UPLOAD_NOISE_BODY =
+  'official\\b[^)\\]]*' +
+  '|(?:music\\s+|lyric\\s+|lyrics\\s+|audio\\s+|video\\s+)?(?:video|audio|lyrics?|visualizer|clip)' +
+  '|(?:with|w/)\\s+lyrics?' +
+  '|(?:full\\s+)?(?:hd|hq|4k|8k|1080p|720p|audio\\s+only)' +
+  '|(?:prod\\.?\\s*by|produced\\s+by)\\b[^)\\]]*' +
+  '|ה?קליפ(?:\\s+ה?רשמי|\\s+מילים)?' +
+  '|ה?אודיו(?:\\s+ה?רשמי)?' +
+  '|ה?שיר\\s+ה?רשמי' +
+  '|וידאו(?:\\s+קליפ)?' +
+  '|(?:עם\\s+)?מילים';
+
+const BRACKET_NOISE_RE = new RegExp(`\\s*[(\\[]\\s*(?:${UPLOAD_NOISE_BODY})\\s*[)\\]]`, 'gi');
+const TRAILING_DASH_NOISE_RE = new RegExp(`\\s*[-–—]\\s*(?:${UPLOAD_NOISE_BODY})\\s*$`, 'i');
+const TRAILING_PIPE_RE = /\s+\|\s*\S.*$/;
+const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
+const YOUTUBE_HOST_RE = /^https?:\/\/(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\//i;
+
+export function cleanSongbookTitle(title: string | null | undefined, artist?: string | null): string {
+  const raw = (title ?? '').replace(/\s+/g, ' ').trim();
+  if (!raw) return '';
+
+  let cleaned = raw;
+  const cleanArtist = (artist ?? '').replace(/\s+/g, ' ').trim();
+  if (cleanArtist && cleanArtist.toLowerCase() !== 'unknown') {
+    const artistPattern = cleanArtist
+      .split(' ')
+      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('\\s+');
+    const stripped = cleaned.replace(new RegExp(`^${artistPattern}\\s*[-–—:|]\\s*`, 'i'), '').trim();
+    if (stripped) cleaned = stripped;
+  }
+
+  const pipeStripped = cleaned.replace(TRAILING_PIPE_RE, '').trim();
+  if (pipeStripped) cleaned = pipeStripped;
+
+  while (true) {
+    const stripped = cleaned
+      .replace(BRACKET_NOISE_RE, '')
+      .replace(TRAILING_DASH_NOISE_RE, '');
+    if (stripped === cleaned) break;
+    const updated = stripped
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/[-–—:|]+$/, '')
+      .trim();
+    if (!updated) break;
+    cleaned = updated;
+  }
+
+  return cleaned || raw;
+}
+
+export function songbookBpm(bpm: number | null | undefined): number | undefined {
+  if (typeof bpm !== 'number' || !Number.isFinite(bpm) || bpm <= 0) return undefined;
+  const rounded = Math.round(bpm);
+  return rounded >= 40 && rounded <= 250 ? rounded : undefined;
+}
+
+export function songbookYoutubeUrl(source: SourceDoc | null | undefined): string {
+  if (!source || source.kind !== 'youtube') return '';
+  const videoId = (source.video_id ?? '').trim();
+  if (YOUTUBE_ID_RE.test(videoId)) {
+    return `https://www.youtube.com/watch?v=${videoId}`;
+  }
+  const url = (source.url ?? '').trim();
+  return YOUTUBE_HOST_RE.test(url) ? url : '';
+}
+
+export function renderSongbookRawText(
+  sheet: SheetDoc,
+  transpose = 0,
+  capo = 0,
+  preferFlats?: boolean,
+): string {
+  const shift = transpose - capo;
+  const useFlats = preferFlats ?? prefersFlatsForKey(transposeKey(sheet.key, shift));
+  const lines: string[] = [];
+  sheet.blocks.forEach((block, i) => {
+    if (block.starts_section && i > 0) lines.push('');
+    if (block.type === 'instrumental') {
+      lines.push(transposeInstrumentalText(block.text, shift, useFlats));
+    } else {
+      const chords = transposeChordRow(block.chord_line, shift, useFlats);
+      if (chords.trim()) lines.push(chords);
+      lines.push(block.text);
+    }
+  });
+  return lines.join('\n').trimEnd() + '\n';
 }
 
 export function renderSheetText(

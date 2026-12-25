@@ -724,11 +724,16 @@ def create_app() -> FastAPI:
                 "Sync it first, so the export has them.",
             )
 
+        try:
+            source = project.read_optional(SourceDoc)
+        except OSError:
+            source = None
+
         # The chosen folder, or the default beside the library: created if
         # it is not there yet, so a fresh install exports without being set up.
         folder = settings().sheets_folder
         try:
-            destination = export.write_export(folder, sheet, song_id)
+            destination = export.write_export(folder, sheet, song_id, source=source)
         except export.ExportError as error:
             raise HTTPException(status_code=400, detail=str(error))
         except Exception as error:
