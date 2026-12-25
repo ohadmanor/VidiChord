@@ -7,13 +7,44 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import sys
 import threading
+import time
 import webbrowser
+from pathlib import Path
+
+_MAX_LOG_BYTES = 2 * 1024 * 1024
 
 
-def _configure_console() -> None:
-    """Make stdout/stderr handle Hebrew titles on a cp1252 console."""
+def _configure_console() -> Path | None:
+    """Make stdout/stderr safe for Hebrew titles and windowless (console=False) runs.
+
+    In a PyInstaller GUI build on Windows, ``sys.stdout`` and ``sys.stderr`` are
+    ``None``. Without redirection, ``print()`` and uvicorn's log formatter fail.
+    Redirect both to ``VidiChord.log`` beside the executable and return its path.
+    """
+    if sys.stdout is None or sys.stderr is None:
+        log_path: Path | None = None
+        stream = None
+        try:
+            base = (
+                Path(sys.executable).resolve().parent
+                if getattr(sys, "frozen", False)
+                else Path(__file__).resolve().parent
+            )
+            log_path = base / "VidiChord.log"
+            mode = "w" if log_path.is_file() and log_path.stat().st_size > _MAX_LOG_BYTES else "a"
+            stream = log_path.open(mode, encoding="utf-8", errors="replace", buffering=1)
+        except OSError:
+            log_path = None
+            stream = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdout is None:
+            sys.stdout = stream
+        if sys.stderr is None:
+            sys.stderr = stream
+        return log_path
+
     for stream in (sys.stdout, sys.stderr):
         encoding = getattr(stream, "encoding", "") or ""
         if encoding.lower() not in ("utf-8", "utf8"):
@@ -21,6 +52,25 @@ def _configure_console() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except (AttributeError, ValueError):
                 pass
+    return None
+
+
+def _update_splash(text: str) -> None:
+    try:
+        import pyi_splash  # type: ignore[import-not-found]
+
+        pyi_splash.update_text(text)
+    except Exception:
+        pass
+
+
+def _close_splash() -> None:
+    try:
+        import pyi_splash  # type: ignore[import-not-found]
+
+        pyi_splash.close()
+    except Exception:
+        pass
 
 
 def _configure_hf() -> None:
@@ -107,19 +157,27 @@ def _configure_path() -> None:
         )
 
 
-def _open_browser(url: str) -> None:
-    def launch() -> None:
-        import time
+def _on_server_ready(port: int, url: str, open_browser: bool) -> None:
+    """Wait until uvicorn is accepting connections, then close the splash and open the browser."""
+    def watch() -> None:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    break
+            except OSError:
+                time.sleep(0.2)
+        _close_splash()
+        if open_browser:
+            webbrowser.open(url)
 
-        time.sleep(1.0)
-        webbrowser.open(url)
-
-    threading.Thread(target=launch, daemon=True).start()
+    threading.Thread(target=watch, name="vidichord-ready", daemon=True).start()
 
 
 def main() -> None:
-    _configure_console()
+    log_path = _configure_console()
     _configure_hf()
+    _update_splash("Starting VidiChord...")
 
     # The package lives beside this file when running from source.
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -135,20 +193,57 @@ def main() -> None:
 
     import uvicorn
 
-    from vidichord.config import PORT
+    from vidichord.config import BACKEND_DIR, PORT
+    from vidichord.tray import TrayIcon
 
+    version = _version()
     url = f"http://127.0.0.1:{PORT}"
-    print(f"VidiChord {_version()} listening on {url}")
+    print(f"VidiChord {version} listening on {url}")
 
-    if os.environ.get("VIDICHORD_NO_BROWSER") != "1":
-        _open_browser(url)
-
-    uvicorn.run(
+    config = uvicorn.Config(
         "vidichord.server:app",
         host="127.0.0.1",
         port=PORT,
         log_level=os.environ.get("VIDICHORD_LOG_LEVEL", "warning"),
     )
+    server = uvicorn.Server(config)
+
+    open_browser = os.environ.get("VIDICHORD_NO_BROWSER") != "1"
+    use_tray = (
+        sys.platform == "win32"
+        and open_browser
+        and os.environ.get("VIDICHORD_NO_TRAY") != "1"
+    )
+
+    tray: TrayIcon | None = None
+    if use_tray:
+        def _quit() -> None:
+            server.should_exit = True
+
+            def _force_exit() -> None:
+                time.sleep(3.0)
+                os._exit(0)
+
+            threading.Thread(target=_force_exit, daemon=True).start()
+
+        ico_candidate = BACKEND_DIR / "VidiChord.ico"
+        tray = TrayIcon(
+            tooltip=f"VidiChord {version}",
+            on_open=lambda: webbrowser.open(url),
+            on_quit=_quit,
+            icon_path=ico_candidate if ico_candidate.is_file() else None,
+            log_path=log_path,
+        )
+        tray.start()
+
+    _on_server_ready(PORT, url, open_browser=open_browser)
+
+    try:
+        server.run()
+    finally:
+        _close_splash()
+        if tray is not None:
+            tray.stop()
 
 
 def _version() -> str:

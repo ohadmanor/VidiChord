@@ -107,6 +107,28 @@ VERSION_RESOURCE.write_text(
 ICON = BACKEND_DIR / "VidiChord.ico"
 ICON_ARG = str(ICON) if ICON.is_file() else None
 
+# Build a clean splash card (dark background + centered logo + room for status
+# text) so the ~20 s onefile unpack has immediate visual feedback with no
+# console window.
+SPLASH_PNG = BUILD_DIR / "VidiChord_splash.png"
+_LOGO_PNG = REPO_DIR / "frontend" / "public" / "VidiChord.png"
+if _LOGO_PNG.is_file():
+    try:
+        from PIL import Image
+
+        _card = Image.new("RGB", (340, 320), (24, 24, 27))
+        _logo = Image.open(_LOGO_PNG).convert("RGBA")
+        _logo.thumbnail((220, 220), Image.Resampling.LANCZOS)
+        _x = (_card.width - _logo.width) // 2
+        _y = 26
+        _card.paste(_logo, (_x, _y), _logo)
+        _card.save(SPLASH_PNG)
+    except Exception as _splash_err:
+        print(f"*** Note: could not generate splash image: {_splash_err}")
+        SPLASH_PNG = _LOGO_PNG
+else:
+    SPLASH_PNG = None
+
 
 # --- payload ---------------------------------------------------------------
 
@@ -347,9 +369,26 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
+splash = (
+    Splash(
+        str(SPLASH_PNG),
+        binaries=a.binaries,
+        datas=a.datas,
+        text_pos=(20, 286),
+        text_size=10,
+        text_color="#d4d4d8",
+        text_default="Loading VidiChord...",
+        minify_script=True,
+        always_on_top=False,
+    )
+    if SPLASH_PNG is not None and SPLASH_PNG.is_file()
+    else None
+)
+
 exe = EXE(
     pyz,
     a.scripts,
+    *([splash, splash.binaries] if splash is not None else []),
     a.binaries,
     a.datas,
     [],
@@ -363,9 +402,9 @@ exe = EXE(
     upx=False,
     upx_exclude=[],
     runtime_tmpdir=None,
-    # Extraction takes a while on every launch; the console makes the wait
-    # visible and carries the pipeline's progress output.
-    console=True,
+    # Windowless build: a splash screen covers the unpack wait, a system tray
+    # icon provides Open / Open Log / Quit, and stdout/stderr go to VidiChord.log.
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

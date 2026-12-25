@@ -112,7 +112,7 @@ def test_main_starts_the_check_before_the_server():
     """The start-up check is only worth having if it runs before any song."""
     source = (BACKEND / "main.py").read_text(encoding="utf-8")
 
-    assert source.index("check_in_background()") < source.index("uvicorn.run(")
+    assert source.index("check_in_background()") < source.index("server.run()")
 
 
 def test_a_newer_release_on_pypi_is_installed(source_checkout):

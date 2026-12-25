@@ -133,7 +133,8 @@ REM --- 3. version -----------------------------------------------------------
 call :step "Version"
 
 set "VERSION="
-for /f "usebackq delims=" %%V in (`"%PY%" -c "from pathlib import Path; import re; m=re.search(r'^__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]', Path('backend/vidichord/__init__.py').read_text(encoding='utf-8'), re.M); print(m.group(1) if m else '')"`) do set "VERSION=%%V"
+"%PY%" -c "from pathlib import Path; import re; m=re.search(r'^__version__\s*=\s*[\x22\x27]([^\x22\x27]+)[\x22\x27]', Path('backend/vidichord/__init__.py').read_text(encoding='utf-8'), re.M); print(m.group(1) if m else '')" > "%SCRATCH%" 2>nul
+if exist "%SCRATCH%" set /p VERSION=<"%SCRATCH%"
 if "%VERSION%"=="" goto no_version
 
 set "EXE_NAME=VidiChord-%VERSION%-win64.exe"
@@ -283,8 +284,9 @@ echo   SHA256   : %SHA256%
 echo   Built in : %ELAPSED%s
 echo.
 echo   Hand over that one file. Every launch unpacks the bundle to a temporary
-echo   folder before the server starts, so give it a minute; the console window
-echo   shows what it is doing and must stay open while the app runs.
+echo   folder before the server starts (a splash screen shows while it loads);
+echo   once running, use the VidiChord system tray icon to re-open or quit the
+echo   app, and check VidiChord.log beside the exe if anything goes wrong.
 echo.
 echo   config.json and the VidiChord_Files library are written next to the exe,
 echo   so keep it somewhere writable - a normal folder, not Program Files.
